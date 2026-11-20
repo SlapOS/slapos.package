@@ -22,5 +22,9 @@
     include_tasks: 2026-10-02.yml
     when: 1790956573 > lookup('file', '/opt/upgrader/last-backport')|int
 
+  - name: Run 2026-11-20 backport
+    include_tasks: 2026-11-20.yml
+    when: 1795188600 > lookup('file', '/opt/upgrader/last-backport')|int
+
   - shell: echo {{ ansible_date_time.epoch }} > /opt/upgrader/last-backport
-    when: 1790956573 > lookup('file', '/opt/upgrader/last-backport')|int
+    when: 1795188600 > lookup('file', '/opt/upgrader/last-backport')|int
