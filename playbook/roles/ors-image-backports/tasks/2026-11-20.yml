@@ -1,0 +1,9 @@
+---
+
+  - debug:
+      msg: "2026-11-20 Backport"
+
+  - set_fact: cn="{{ ansible_hostname }}"
+
+  - name: Set 444 on private key
+    file: path=/opt/private-key/{{ cn }}.key mode=0444
