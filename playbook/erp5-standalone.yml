@@ -3,11 +3,11 @@
   connection: local
 
   vars:
-    software_release_url: https://lab.nexedi.com/nexedi/slapos/raw/1.0.248/software/erp5/software.cfg
+    software_release_url: https://lab.nexedi.com/nexedi/slapos/-/raw/1.0.533/software/erp5/software-py3.cfg
     bt5_list: erp5_full_text_mroonga_catalog erp5_configurator_standard
     startup_playbook_id: erp5-standalone.yml
     playbook_name: erp5
     request_instance_template: request-erp5.j2
-    request_frontend_template: request-erp5-frontend.j2
+    request_frontend_template: request-frontend-master.j2
   roles:
     - standalone-shared
