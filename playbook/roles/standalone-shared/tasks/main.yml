@@ -50,6 +50,9 @@
   - name: create erp5-show
     copy: src=erp5-show dest=/usr/local/bin/erp5-show mode=0755
 
+  - name: create standalone-instance-ipv4
+    copy: src=standalone-instance-ipv4 dest=/usr/local/bin/standalone-instance-ipv4 mode=0755
+
   - name: Add startup script
     template: src=start-script.j2 dest=/usr/local/bin/{{ playbook_name }}-startup mode=0755
 
