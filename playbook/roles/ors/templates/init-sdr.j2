@@ -1,13 +1,37 @@
 #!/bin/bash
+# Build and load the SDR kernel driver of an Amarisoft software tree
+#
+# Usage: init-sdr AMARISOFT_DIR [FORCE]
+# AMARISOFT_DIR must belong to the caller (or to root). The driver is built
+# in a copy that only root can write.
 
-DIR=$(dirname $(realpath $0))
-AMARISOFT_PATH=$1
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] ; then
+  >&2 echo "Usage: $0 AMARISOFT_DIR [FORCE]" ; exit 1
+fi
+AMARISOFT_PATH=$(realpath -e -- "$1") || exit 1
 FORCE=$2
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+KERNEL_DIR="$AMARISOFT_PATH/trx_sdr/kernel"
+if ! [ -d "$KERNEL_DIR" ] ; then
+  >&2 echo "$KERNEL_DIR is not a directory" ; exit 1
+fi
+OWNER=$(stat -c %u -- "$AMARISOFT_PATH")
+if [ "$OWNER" != 0 ] && [ "$OWNER" != "${SUDO_UID:-0}" ] ; then
+  >&2 echo "$AMARISOFT_PATH does not belong to the caller" ; exit 1
+fi
+
 if [ -z "$FORCE" ] ; then
   lsmod | grep -q sdr && exit
 else
   lsmod | grep -q sdr && rmmod sdr
 fi
-cd $AMARISOFT_PATH/trx_sdr/kernel
-make clean && make && bash init.sh
+
+BUILD_DIR=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$BUILD_DIR"' EXIT
+cp -R -- "$KERNEL_DIR" "$BUILD_DIR/kernel" || exit 1
+# The Makefile reads ../VERSION
+if [ -f "$AMARISOFT_PATH/trx_sdr/VERSION" ] ; then
+  cp -- "$AMARISOFT_PATH/trx_sdr/VERSION" "$BUILD_DIR/VERSION" || exit 1
+fi
+cd "$BUILD_DIR/kernel" && make clean && make && bash init.sh
