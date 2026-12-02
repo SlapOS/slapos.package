@@ -17,22 +17,26 @@ conn = sqlite3.connect("/opt/slapos/slapproxy.db")
 proxy_table_name_dict = {t.rstrip(string.digits): t for t, in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}
 
+# software release URLs of the supported frontends
+FRONTEND_SOFTWARE_LIST = ('software/apache-frontend', 'software/rapid-cdn')
+
+def is_frontend(software_release):
+  return any(f in software_release for f in FRONTEND_SOFTWARE_LIST)
+
 def fmt_date():
   return time.strftime("%Y%m%d")
 
 # get all of the installed software types by checking the SR urls
 # return a list, and run routine on all of them
 def discover_software():
-  qry = conn.execute("SELECT DISTINCT url FROM %(software)s" % proxy_table_name_dict)
+  # ignore the software releases that are removed
+  qry = conn.execute("SELECT DISTINCT url FROM %(software)s WHERE requested_state != 'destroyed'" % proxy_table_name_dict)
   return [row[0] for row in qry if row[0]]
 
 def get_connection_information(software_release):
-  if 'software/apache-frontend' not in software_release:
-    partition_reference = 'instance-of-%'
-  elif 'software/apache-frontend' in software_release:
-    partition_reference = 'apache-frontend-1'
-  else:
+  if is_frontend(software_release):
     raise ValueError
+  partition_reference = 'instance-of-%'
 
   qry = conn.execute("SELECT connection_xml FROM %(partition)s WHERE connection_xml IS NOT NULL AND software_release=? AND partition_reference LIKE ?" % proxy_table_name_dict, (software_release, partition_reference) )
   xml = None
@@ -44,38 +48,27 @@ def get_connection_information(software_release):
     return (None, None)
 
   instance = minidom.parseString(xml)
-  if partition_reference.startswith('instance-of-'):
-    try:
-      el = instance.getElementsByTagName('parameter')[0]
-      value = el.childNodes[0].nodeValue
-    except:
-      return "error"
+  try:
+    el = instance.getElementsByTagName('parameter')[0]
+    value = el.childNodes[0].nodeValue
+  except:
+    return "error"
 
-    # remove leading and trailing '"' character
-    # from serialized partition information inside SQlite DB
-    if value.startswith('"') and value.endswith('"'):
-      value = value[1:-1].replace('\\"', '"')
+  # remove leading and trailing '"' character
+  # from serialized partition information inside SQlite DB
+  if value.startswith('"') and value.endswith('"'):
+    value = value[1:-1].replace('\\"', '"')
 
-    if not value.startswith("{"):
-      value = "\"" + value + "\""
-    json_text = json.loads(value)
+  if not value.startswith("{"):
+    value = "\"" + value + "\""
+  json_text = json.loads(value)
 
-    if 'family-admin' in json_text:
-      return (json_text['family-admin'], json_text['inituser-password'])
-    elif 'insecure' in json_text:
-      return (json_text, None)
-    else:
-      return (None, None)
-  elif partition_reference == 'apache-frontend-1':
-    ip = None
-    for el in instance.getElementsByTagName('parameter'):
-      if el.getAttribute('id') == 'private-ipv4':
-        if len(el.childNodes) > 0:
-          ip = str(el.childNodes[0].nodeValue) or None
-          break
-    return (ip, None)
+  if 'family-admin' in json_text:
+    return (json_text['family-admin'], json_text['inituser-password'])
+  elif 'insecure' in json_text:
+    return (json_text, None)
   else:
-    raise ValueError
+    return (None, None)
 
 def check_tables():
   if 'partition' not in proxy_table_name_dict:
@@ -116,9 +109,7 @@ def status():
     build = False
 
   if build:
-    erp5_sr = [q for q in software_release_list if 'software/apache-frontend' not in q][0]
-    frn_sr = [q for q in software_release_list
-        if 'software/apache-frontend' in q][0]
+    erp5_sr = [q for q in software_release_list if not is_frontend(q)][0]
     zope_ip, pw = get_connection_information(erp5_sr)
 
     try:
@@ -135,7 +126,6 @@ def status():
         frontend = zope_ip
       else:
         frontend = 'https://' + hostname
-    frontend_ip, _ = get_connection_information(frn_sr)
 
     connected = False
     if frontend is not None:
@@ -156,7 +146,8 @@ def status():
       except urllib.error.URLError as e:
         print("Zope not available yet: %s" % e)
 
-    if zope_ip is None or frontend is None or frontend_ip is None or not connected:
+    # the request to the frontend checks that the frontend is ready
+    if zope_ip is None or frontend is None or not connected:
       print("Build successful, please wait for instantiation")
       sys.exit(2)
 

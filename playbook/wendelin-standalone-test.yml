@@ -3,11 +3,11 @@
   connection: local
 
   vars:
-    software_release_url: https://lab.nexedi.com/nexedi/slapos/raw/master/software/wendelin/software.cfg
+    software_release_url: https://lab.nexedi.com/nexedi/slapos/-/raw/master/software/wendelin/software-py3.cfg
     bt5_list: erp5_full_text_myisam_catalog erp5_configurator_standard erp5_wendelin_configurator erp5_scalability_test erp5_wendelin_scalability_test erp5_wendelin_test_auto_configuration
     startup_playbook_id: wendelin-standalone.yml
     request_instance_template: request-erp5.j2
-    request_frontend_template: request-erp5-frontend.j2
+    request_frontend_template: request-frontend-master.j2
     playbook_name: wendelin
   roles:
     - standalone-shared
