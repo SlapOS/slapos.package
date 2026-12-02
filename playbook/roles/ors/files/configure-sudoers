@@ -1,14 +1,20 @@
 #!/bin/bash
+set -e
 mkdir -p /etc/sudoers.d
-PARTITION_AMOUNT="$(sed -n 's/partition_amount = \(.*\)/\1/gp' /etc/opt/slapos/slapos.cfg)"
+PARTITION_AMOUNT="$(sed -n 's/^partition_amount *= *\([0-9]*\)$/\1/p' /etc/opt/slapos/slapos.cfg)"
 
+# Write each file to a temporary file, check it with visudo, then install it
 add_line() {
-  echo "Configuring /etc/sudoers.d/slapuser-$1-$2"
-  for i in $(seq 0 $(($PARTITION_AMOUNT-1))); do
-    echo "slapuser$i ALL=NOPASSWD:$3" >> slapuser-$1-$2
+  local file=/etc/sudoers.d/slapuser-$1-$2
+  local tmp
+  echo "Configuring $file"
+  tmp=$(mktemp)
+  for i in $(seq 0 $((${PARTITION_AMOUNT:-0}-1))); do
+    echo "slapuser$i ALL=NOPASSWD:$3" >> "$tmp"
   done
-  mv slapuser-$1-$2 /etc/sudoers.d/
-  chmod 440 /etc/sudoers.d/slapuser-$1-$2
+  chmod 440 "$tmp"
+  visudo -cqf "$tmp"
+  mv -f "$tmp" "$file"
 }
 add_commands() {
   for c in "${@:3}"; do
