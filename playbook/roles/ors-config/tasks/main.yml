@@ -1,0 +1,62 @@
+---
+
+# Root API of the ORS for the SlapOS partitions, see files/README.md
+
+  - name: Create {{ ors_config_dir }} directories
+    file: path="{{ item }}" state=directory owner=root group=root mode=0755
+    with_items:
+      - "{{ ors_config_dir }}"
+      - "{{ ors_config_dir }}/lib"
+
+  - name: Create /var/lib/ors-config directory
+    file: path=/var/lib/ors-config state=directory owner=root group=root mode=0700
+
+  - name: Copy ors-config README
+    copy: src=README.md dest={{ ors_config_dir }}/README.md owner=root group=root mode=0644
+
+  - name: Copy ors-config library
+    copy: src=lib/ors_config.py dest={{ ors_config_dir }}/lib/ors_config.py owner=root group=root mode=0644
+
+  - name: Copy ors-config internal commands
+    copy: src=lib/{{ item }} dest={{ ors_config_dir }}/lib/{{ item }} owner=root group=root mode=0550
+    with_items:
+      - network-confirm
+      - network-restore
+      - network-rollback
+
+  - name: Copy ors-config commands open to the partitions
+    copy: src=bin/{{ item }} dest={{ ors_config_dir }}/{{ item }} owner=root group=root mode=0550
+    with_items:
+      - status
+      - network-apply
+      - slapos-apply
+
+  - name: Create /etc/systemd/network/dhcp.network.d directory
+    file: path=/etc/systemd/network/dhcp.network.d state=directory owner=root group=root mode=0755
+
+  # Not reloaded here: networkd reads it at the next reload or boot
+  - name: Keep the re6st and slapos addresses when networkd reconfigures dhcp.network
+    copy: src=dhcp-keep-configuration.conf dest=/etc/systemd/network/dhcp.network.d/ors-config-keep-configuration.conf owner=root group=root mode=0644
+
+  - name: Install ors-config-network.service
+    copy: src=ors-config-network.service dest=/etc/systemd/system/ors-config-network.service owner=root group=root mode=0644
+    register: ors_config_unit
+
+  # Enable only: starting the unit now would drop a pending network change
+  - name: Enable ors-config-network.service
+    systemd: name=ors-config-network.service enabled=yes daemon_reload="{{ ors_config_unit.changed }}"
+
+  - name: Get the number of partitions
+    shell: sed -n 's/^partition_amount *= *\([0-9]*\)/\1/p' /etc/opt/slapos/slapos.cfg
+    register: partition_amount
+    changed_when: false
+
+  - name: Allow the partitions to run the ors-config commands as root
+    template:
+      src: sudoers.j2
+      dest: /etc/sudoers.d/slapuser-ors-config
+      owner: root
+      group: root
+      mode: '0440'
+      validate: 'visudo -cf %s'
+    when: partition_amount.stdout != ""

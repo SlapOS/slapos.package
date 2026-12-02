@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore the committed ors-config network configuration
+DefaultDependencies=no
+After=local-fs.target
+Before=systemd-networkd.service systemd-resolved.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/ors-config/lib/network-restore
+
+[Install]
+WantedBy=systemd-networkd.service
