@@ -7,11 +7,15 @@
         - iptables
       state: present
 
+  - name: Create the directory of the generated files
+    file: path={{ standalone_directory }} state=directory mode=0755
+
+  # erp5-show reads this file
   - name: Store domain for other scripts
-    copy: content="{{ frontend_custom_domain }}" dest=/tmp/playbook-frontend-custom-domain mode=0644
+    copy: content="{{ frontend_custom_domain }}" dest={{ standalone_directory }}/frontend-custom-domain mode=0644
 
   - name: create instance request script
-    template: src={{ request_instance_template }} dest=/tmp/playbook-request-{{ playbook_name }} mode=0700
+    template: src={{ request_instance_template }} dest={{ standalone_directory }}/request-{{ playbook_name }} mode=0700
 
   - name: Supply and Request ERP5 Cluster
     cron:
@@ -19,10 +23,10 @@
       user=root
       name="ERP5 Instance Request"
       minute=*/5
-      job="/usr/bin/slapos console '/tmp/playbook-request-{{ playbook_name }}' > /dev/null 2>&1"
+      job="/usr/bin/slapos console '{{ standalone_directory }}/request-{{ playbook_name }}' > /dev/null 2>&1"
 
   - name: create frontend request script
-    template: src={{ request_frontend_template }} dest=/tmp/playbook-request-frontend-{{ playbook_name }} mode=0700
+    template: src={{ request_frontend_template }} dest={{ standalone_directory }}/request-frontend-{{ playbook_name }} mode=0700
 
   - name: Supply and Request ERP5 Frontend
     cron:
@@ -30,10 +34,10 @@
       user=root
       name="ERP5 Frontend Request"
       minute=*/5
-      job="/usr/bin/slapos console '/tmp/playbook-request-frontend-{{ playbook_name }}' > /dev/null 2>&1"
+      job="/usr/bin/slapos console '{{ standalone_directory }}/request-frontend-{{ playbook_name }}' > /dev/null 2>&1"
 
   - name: Create firewall script
-    template: src={{ firewall_setup_template }} dest=/tmp/playbook-firewall-setup-{{ playbook_name }} mode=0700
+    template: src={{ firewall_setup_template }} dest={{ standalone_directory }}/firewall-setup-{{ playbook_name }} mode=0700
 
   - name: Setup firewall
     cron:
@@ -41,7 +45,7 @@
       user=root
       name="Setup firewall"
       minute=*/5
-      job="/tmp/playbook-firewall-setup-{{ playbook_name }} > /dev/null 2>&1"
+      job="{{ standalone_directory }}/firewall-setup-{{ playbook_name }} > /dev/null 2>&1"
 
   - name: create erp5-show
     copy: src=erp5-show dest=/usr/local/bin/erp5-show mode=0755
