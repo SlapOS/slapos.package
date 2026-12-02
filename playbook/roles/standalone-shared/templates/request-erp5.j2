@@ -35,6 +35,36 @@ parameter_dict = {
   }
 }
 
+# The instance requests its frontend shared instance from
+# frontend_software_release_url, on the "admin" zope family.
+frontend_parameter_dict = {
+  "custom_domain": "{{ frontend_custom_domain }}",
+  "https-only": "true",
+}
+if "{{ frontend_server_alias }}":
+  frontend_parameter_dict["server-alias"] = "{{ frontend_server_alias }}"
+ssl_file_dict = {
+  "ssl_crt": "{{ frontend_ssl_crt_file }}",
+  "ssl_key": "{{ frontend_ssl_key_file }}",
+  "ssl_ca_crt": "{{ frontend_ssl_ca_crt_file }}",
+}
+for key, path in ssl_file_dict.items():
+  try:
+    data = open(path).read().strip()
+  except IOError:
+    continue
+  if data:
+    frontend_parameter_dict[key] = data
+parameter_dict["frontend"] = {
+  "default": {
+    "zope-family": "admin",
+    # serve the Zope root, as the frontend requested by the playbook did
+    "internal-path": "",
+    "software-url": "{{ frontend_software_release_url }}",
+    "instance-parameters": frontend_parameter_dict,
+  }
+}
+
 # Choose a title
 title = "instance-of-{{ playbook_name }}"
 
