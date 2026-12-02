@@ -1,0 +1,31 @@
+# The instance requests its frontend shared instance from
+# frontend_software_release_url, on the "admin" zope family.
+# This file is included in the instance request scripts. It sets the
+# "frontend" key of parameter_dict.
+frontend_parameter_dict = {
+  "custom_domain": {{ frontend_custom_domain | to_json }},
+  "https-only": "true",
+}
+if {{ frontend_server_alias | to_json }}:
+  frontend_parameter_dict["server-alias"] = {{ frontend_server_alias | to_json }}
+ssl_file_dict = {
+  "ssl_crt": {{ frontend_ssl_crt_file | to_json }},
+  "ssl_key": {{ frontend_ssl_key_file | to_json }},
+  "ssl_ca_crt": {{ frontend_ssl_ca_crt_file | to_json }},
+}
+for key, path in ssl_file_dict.items():
+  try:
+    data = open(path).read().strip()
+  except IOError:
+    continue
+  if data:
+    frontend_parameter_dict[key] = data
+parameter_dict["frontend"] = {
+  "default": {
+    "zope-family": "admin",
+    # serve the Zope root
+    "internal-path": "",
+    "software-url": {{ frontend_software_release_url | to_json }},
+    "instance-parameters": frontend_parameter_dict,
+  }
+}

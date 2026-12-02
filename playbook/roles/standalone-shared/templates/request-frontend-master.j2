@@ -2,5 +2,5 @@ computer_id = 'local_computer'
 frontend_software_release_url = '{{ frontend_software_release_url }}'
 supply(frontend_software_release_url, computer_id)
 # frontend master partition
-# The ERP5 instance requests the frontend shared instance (see request-erp5.j2).
+# The instance requests the frontend shared instance (see frontend-parameter.j2).
 request(software_release=frontend_software_release_url, partition_reference='{{ frontend_master_reference }}')
