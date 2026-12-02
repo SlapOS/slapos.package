@@ -23,7 +23,8 @@ def fmt_date():
 # get all of the installed software types by checking the SR urls
 # return a list, and run routine on all of them
 def discover_software():
-  qry = conn.execute("SELECT DISTINCT url FROM %(software)s" % proxy_table_name_dict)
+  # ignore the software releases that are removed
+  qry = conn.execute("SELECT DISTINCT url FROM %(software)s WHERE requested_state != 'destroyed'" % proxy_table_name_dict)
   return [row[0] for row in qry if row[0]]
 
 def get_connection_information(software_release):
