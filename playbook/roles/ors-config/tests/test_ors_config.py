@@ -28,11 +28,28 @@ partition_amount = 20
 ipv6_prefixshift = 7
 """
 
-STATIC_REQUEST = {
+STATIC_NETWORK = {
   'ipv6-mode': 'static',
   'static-ipv6': {'address': '2001:db8:0:100::2/56', 'gateway': 'fe80::1'},
   'dns': {'mode': 'manual', 'server-list': ['2001:db8::53', '192.0.2.53']},
 }
+STATIC_REQUEST = {'network': STATIC_NETWORK}
+
+
+def makeCertificate(common_name):
+  d = tempfile.mkdtemp()
+  try:
+    subprocess.check_call(['openssl', 'req', '-x509', '-newkey', 'rsa:2048',
+      '-nodes', '-subj', '/O=Test/CN=' + common_name, '-days', '1',
+      '-keyout', os.path.join(d, 'key'), '-out', os.path.join(d, 'cert')],
+      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(os.path.join(d, 'cert')) as c, open(os.path.join(d, 'key')) as k:
+      return c.read(), k.read()
+  finally:
+    shutil.rmtree(d)
+
+
+CERTIFICATE, KEY = makeCertificate('CERTLOGIN-1-COMP-1')
 
 
 class FakeRunner(object):
@@ -64,6 +81,8 @@ class OrsConfigTestCase(unittest.TestCase):
     os.makedirs(os.path.join(self.root, 'sys/class/net/lo'))
     self.writeFile('etc/opt/slapos/slapos.cfg',
       SLAPOS_CFG % self.interface_name)
+    self.writeFile('etc/opt/slapos/ssl/certificate', CERTIFICATE)
+    self.writeFile('etc/opt/slapos/ssl/key', KEY)
     self.writeFile(ors_config.KEEP_CONFIGURATION_DROPIN,
       '[Network]\nKeepConfiguration=yes\n')
     self.time = 1000000
@@ -85,19 +104,21 @@ class OrsConfigTestCase(unittest.TestCase):
     return os.path.exists(os.path.join(self.root, relative))
 
 
+
+
 class TestPrecondition(OrsConfigTestCase):
 
   interface_name = 'lo'
 
-  def test_network_apply_refused_on_lo(self):
-    with self.assertRaisesRegex(ors_config.ApiError, 'still on lo'):
-      self.api.networkApply(STATIC_REQUEST)
+  def test_apply_refused_on_lo(self):
+    with self.assertRaisesRegex(ors_config.ApiError, 'loopback interface'):
+      self.api.apply(STATIC_REQUEST)
     self.assertEqual(self.runner.call_list, [])
 
   def test_status_reports_lo(self):
     status = self.api.status()
-    self.assertIn('still on lo', status['error'])
-    self.assertEqual(status['ipv6-interface'], 'lo')
+    self.assertIn('loopback interface', status['error'])
+    self.assertNotIn('lo', status['error'].replace('loopback', ''))
 
 
 class TestKeepConfiguration(OrsConfigTestCase):
@@ -105,7 +126,7 @@ class TestKeepConfiguration(OrsConfigTestCase):
   def test_refused_without_keep_configuration(self):
     os.unlink(os.path.join(self.root, ors_config.KEEP_CONFIGURATION_DROPIN))
     with self.assertRaisesRegex(ors_config.ApiError, 'run the ors playbook'):
-      self.api.networkApply(STATIC_REQUEST)
+      self.api.apply(STATIC_REQUEST)
     self.assertEqual(self.runner.call_list, [])
 
 
@@ -113,19 +134,26 @@ class TestValidation(OrsConfigTestCase):
 
   def assertRefused(self, request, message):
     with self.assertRaisesRegex(ors_config.ApiError, message):
-      self.api.networkApply(request)
-    self.assertEqual(self.runner.call_list, [])
+      self.api.apply(request)
+    self.assertEqual(self.runner.commandList('systemd-run'), [])
+    self.assertIsNone(self.api.readState()['pending'])
 
   def static(self, **kw):
-    request = json.loads(json.dumps(STATIC_REQUEST))
-    request['static-ipv6'].update(kw)
-    return request
+    network = json.loads(json.dumps(STATIC_NETWORK))
+    network['static-ipv6'].update(kw)
+    return {'network': network}
 
   def test_unknown_field(self):
     self.assertRefused(dict(STATIC_REQUEST, foo=1), 'unknown field')
+    self.assertRefused({'network': dict(STATIC_NETWORK, foo=1)},
+      'unknown field')
+
+  def test_network_fields_are_not_at_top_level(self):
+    self.assertRefused({'ipv6-mode': 'static'}, 'unknown field')
+    self.assertRefused({'network': {'confirm': ''}}, 'unknown field')
 
   def test_bad_mode(self):
-    self.assertRefused({'ipv6-mode': 'dhcp'}, 'ipv6-mode')
+    self.assertRefused({'network': {'ipv6-mode': 'dhcp'}}, 'ipv6-mode')
 
   def test_address_without_prefix(self):
     self.assertRefused(self.static(address='2001:db8::2'), 'prefix length')
@@ -144,24 +172,75 @@ class TestValidation(OrsConfigTestCase):
     self.assertRefused(self.static(mtu='1500'), 'mtu')
 
   def test_dns(self):
-    self.assertRefused(dict(STATIC_REQUEST, dns={'mode': 'manual'}),
+    def dns(**kw):
+      return {'network': dict(STATIC_NETWORK, dns=dict(mode='manual', **kw))}
+    self.assertRefused(dns(), 'server-list')
+    self.assertRefused(dns(**{'server-list': ['192.0.2.1'] * 4}),
       'server-list')
-    self.assertRefused(dict(STATIC_REQUEST, dns={'mode': 'manual',
-      'server-list': ['192.0.2.1'] * 4}), 'server-list')
-    self.assertRefused(dict(STATIC_REQUEST, dns={'mode': 'manual',
-      'server-list': ['example.com']}), 'server-list')
+    self.assertRefused(dns(**{'server-list': ['example.com']}), 'server-list')
 
   def test_timeout_range(self):
     self.assertRefused(dict(STATIC_REQUEST, **{'confirm-timeout-minutes': 1}),
       'confirm-timeout-minutes')
 
-  def test_hash_ignores_confirm_and_timeout(self):
-    a = self.api.normaliseNetworkRequest(STATIC_REQUEST)
-    b = self.api.normaliseNetworkRequest(dict(STATIC_REQUEST, confirm='x',
-      **{'confirm-timeout-minutes': 20}))
-    self.assertEqual(self.api.networkHash(a), self.api.networkHash(b))
-    c = self.api.normaliseNetworkRequest(dict(STATIC_REQUEST, revision=1))
-    self.assertNotEqual(self.api.networkHash(a), self.api.networkHash(c))
+  def test_bad_master_url(self):
+    for url in ('ftp://x', 'https://x/\n[evil]', 'nothing'):
+      self.assertRefused({'slapos': {'master-url': url}}, 'master-url')
+
+  def test_certificate_key_mismatch(self):
+    cert, _ = makeCertificate('CERTLOGIN-2-COMP-2')
+    self.assertRefused({'slapos': {'certificate': cert}}, 'do not match')
+
+  def test_certificate_without_computer(self):
+    cert, key = makeCertificate('somebody')
+    self.assertRefused({'slapos': {'certificate': cert, 'key': key}},
+      'COMP-NNNN')
+
+  def test_garbage_certificate(self):
+    self.assertRefused({'slapos': {'certificate': 'garbage', 'key': 'garbage'}},
+      'valid PEM')
+
+
+class TestHash(OrsConfigTestCase):
+
+  def hash(self, request):
+    normalised, _ = self.api.normaliseRequest(request)
+    return self.api.configurationHash(normalised)
+
+  def test_confirm_and_timeout_are_not_in_the_hash(self):
+    self.assertEqual(self.hash(STATIC_REQUEST), self.hash(dict(STATIC_REQUEST,
+      confirm='x', **{'confirm-timeout-minutes': 20})))
+
+  def test_revision_is_in_the_hash(self):
+    self.assertNotEqual(self.hash(STATIC_REQUEST),
+      self.hash(dict(STATIC_REQUEST, revision=1)))
+
+  def test_slapos_is_in_the_hash(self):
+    self.assertNotEqual(self.hash(STATIC_REQUEST), self.hash(dict(
+      STATIC_REQUEST, slapos={'master-url': 'https://other.example.com/'})))
+
+  def test_empty_slapos_fields_keep_the_committed_values(self):
+    # bouture.json has no certificate and no key: the copy of the instance in
+    # the local slapproxy must give the same hash.
+    full = {'master-url': 'https://slap.example.com/',
+            'certificate': CERTIFICATE, 'key': KEY}
+    self.assertEqual(self.hash(dict(STATIC_REQUEST, slapos=full)),
+      self.hash(dict(STATIC_REQUEST, slapos={
+        'master-url': 'https://slap.example.com/'})))
+    self.assertEqual(self.hash(dict(STATIC_REQUEST, slapos=full)),
+      self.hash(STATIC_REQUEST))
+
+  def test_no_secret_in_the_state(self):
+    cert, key = makeCertificate('CERTLOGIN-2-COMP-4657')
+    self.api.apply(dict(STATIC_REQUEST, slapos={'certificate': cert,
+      'key': key}))
+    with open(os.path.join(self.root, 'var/lib/ors-config/pending',
+                           'request.json')) as f:
+      request = f.read()
+    self.assertNotIn('PRIVATE', request)
+    self.assertIn('COMP-4657', request)
+    with open(self.api.log_file) as f:
+      self.assertNotIn('PRIVATE', f.read())
 
 
 class TestNetwork(OrsConfigTestCase):
@@ -169,8 +248,8 @@ class TestNetwork(OrsConfigTestCase):
   network_file = 'run/systemd/network/05-ors-config-enp2s0.network'
   dns_file = 'run/systemd/resolved.conf.d/ors-config.conf'
 
-  def apply(self, request=STATIC_REQUEST, **kw):
-    return self.api.networkApply(dict(request, **kw))
+  def apply(self, network=STATIC_NETWORK, **kw):
+    return self.api.apply(dict({'network': network}, **kw))
 
   def test_static_pending(self):
     result = self.apply()
@@ -193,6 +272,8 @@ class TestNetwork(OrsConfigTestCase):
       '--unit=ors-config-rollback')), 1)
     self.assertEqual(self.runner.commandList('networkctl'),
       [['networkctl', 'reload']])
+    # The slapos node configuration did not change
+    self.assertEqual(self.runner.commandList(ors_config.BOUTURE_CONFIGURE), [])
     # Same request again: no new change
     self.runner.call_list = []
     self.assertEqual(self.apply()['status'], 'pending')
@@ -200,48 +281,53 @@ class TestNetwork(OrsConfigTestCase):
 
   def test_no_change_is_committed(self):
     # re6st with the default DNS is the configuration of the playbook
-    result = self.apply({'ipv6-mode': 're6st', 'dns': {'mode': 'default'}})
-    self.assertEqual(result['status'], 'committed')
-    self.assertEqual(self.runner.call_list, [])
-    self.assertEqual(self.api.readState()['committed']['hash'],
-      result['hash'])
-    # Same effective configuration with another revision
-    self.assertEqual(self.apply({'ipv6-mode': 're6st', 'revision': 3})
-      ['status'], 'committed')
+    for request in ({}, {'network': {}},
+                    {'network': {'ipv6-mode': 're6st'}, 'revision': 3}):
+      result = self.api.apply(request)
+      self.assertEqual(result['status'], 'committed')
+      self.assertEqual(self.api.readState()['committed']['hash'],
+        result['hash'])
     self.assertEqual(self.runner.call_list, [])
 
   def test_mtu(self):
-    request = json.loads(json.dumps(STATIC_REQUEST))
-    request['static-ipv6']['mtu'] = 1400
-    self.apply(request)
+    network = json.loads(json.dumps(STATIC_NETWORK))
+    network['static-ipv6']['mtu'] = 1400
+    self.apply(network)
     self.assertIn('[Link]\nMTUBytes=1400\n', self.readFile(self.network_file))
 
   def test_confirm(self):
-    network_hash = self.apply()['hash']
+    configuration_hash = self.apply()['hash']
     self.runner.call_list = []
-    result = self.apply(confirm=network_hash)
+    result = self.apply(confirm=configuration_hash)
     self.assertEqual(result['status'], 'committed')
     self.assertEqual(self.runner.commandList('systemctl', 'disable'),
       [['systemctl', 'disable', 're6stnet.service']])
     self.assertEqual(len(self.runner.commandList('systemd-run')), 1)
     self.assertIn('format', self.runner.commandList('systemd-run')[0])
     state = self.api.readState()
-    self.assertEqual(state['committed']['hash'], network_hash)
+    self.assertEqual(state['committed']['hash'], configuration_hash)
     self.assertIsNone(state['pending'])
     # A reboot keeps the committed configuration
     os.unlink(os.path.join(self.root, self.network_file))
-    self.api.networkRestore()
+    self.api.restore()
     self.assertTrue(self.exists(self.network_file))
     self.assertEqual(self.api.status()['ipv6-mode'], 'static')
+
+  def test_missing_network_keeps_the_committed_one(self):
+    configuration_hash = self.apply()['hash']
+    self.apply(confirm=configuration_hash)
+    result = self.api.apply({})
+    self.assertEqual(result['status'], 'committed')
+    self.assertEqual(result['hash'], configuration_hash)
 
   def test_wrong_confirm(self):
     self.apply()
     self.assertEqual(self.apply(confirm='000000000000')['status'], 'pending')
 
   def test_rollback(self):
-    network_hash = self.apply()['hash']
+    configuration_hash = self.apply()['hash']
     self.runner.call_list = []
-    self.assertEqual(self.api.networkRollback(network_hash)['status'],
+    self.assertEqual(self.api.rollback(configuration_hash)['status'],
       'rejected')
     self.assertFalse(self.exists(self.network_file))
     self.assertFalse(self.exists(self.dns_file))
@@ -262,7 +348,7 @@ class TestNetwork(OrsConfigTestCase):
     self.apply(dhcp, confirm=first)
     second = self.apply()['hash']
     self.assertTrue(self.exists(self.network_file))
-    self.api.networkRollback(second)
+    self.api.rollback(second)
     self.assertFalse(self.exists(self.network_file))
     self.assertIn('UseDNS=yes', self.readFile(
       'run/systemd/network/dhcp.network.d/ors-config.conf'))
@@ -282,82 +368,106 @@ class TestNetwork(OrsConfigTestCase):
 
   def test_reboot_drops_pending(self):
     self.apply()
-    self.api.networkRestore()
+    self.api.restore()
     self.assertFalse(self.exists(self.network_file))
     self.assertIsNone(self.api.readState()['pending'])
 
   def test_rollback_of_other_hash(self):
     self.apply()
-    self.assertEqual(self.api.networkRollback('000000000000')['status'],
+    self.assertEqual(self.api.rollback('000000000000')['status'],
       'not-pending')
     self.assertTrue(self.exists(self.network_file))
 
   def test_prefix_warning(self):
-    request = json.loads(json.dumps(STATIC_REQUEST))
-    request['static-ipv6']['address'] = '2001:db8::2/64'
-    warning_list = self.apply(request)['warning-list']
+    network = json.loads(json.dumps(STATIC_NETWORK))
+    network['static-ipv6']['address'] = '2001:db8::2/64'
+    warning_list = self.apply(network)['warning-list']
     self.assertEqual(len(warning_list), 1)
     self.assertIn('/56 or shorter', warning_list[0])
 
 
 class TestSlapos(OrsConfigTestCase):
 
-  def makeCertificate(self, common_name):
-    d = tempfile.mkdtemp()
-    self.addCleanup(shutil.rmtree, d)
-    subprocess.check_call(['openssl', 'req', '-x509', '-newkey', 'rsa:2048',
-      '-nodes', '-subj', '/O=Test/CN=' + common_name, '-days', '1',
-      '-keyout', os.path.join(d, 'key'), '-out', os.path.join(d, 'cert')],
-      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with open(os.path.join(d, 'cert')) as c, open(os.path.join(d, 'key')) as k:
-      return c.read(), k.read()
-
   def setUp(self):
     super(TestSlapos, self).setUp()
-    cert, key = self.makeCertificate('CERTLOGIN-1-COMP-1')
-    self.writeFile('etc/opt/slapos/ssl/certificate', cert)
-    self.writeFile('etc/opt/slapos/ssl/key', key)
+    self.writeFile(ors_config.BOUTURE_CONFIGURE.lstrip('/'), '')
+
+  def apply(self, slapos, **kw):
+    return self.api.apply(dict({'slapos': slapos}, **kw))
 
   def test_unchanged(self):
-    self.assertEqual(self.api.slaposApply({})['status'], 'unchanged')
+    self.assertEqual(self.apply({})['status'], 'committed')
+    self.assertEqual(self.apply({'master-url': 'https://slap.example.com/',
+      'certificate': CERTIFICATE, 'key': KEY})['status'], 'committed')
+    # Same certificate and key: openssl does not check them again
+    self.assertEqual(self.runner.call_list, [])
 
-  def test_master_url(self):
-    result = self.api.slaposApply({'master-url': 'https://[2001:db8::1]:4000'})
-    self.assertEqual(result['status'], 'changed')
-    self.assertEqual(result['master-url'], 'https://[2001:db8::1]:4000')
+  def test_master_url_pending_then_confirm(self):
+    slapos = {'master-url': 'https://[2001:db8::1]:4000'}
+    result = self.apply(slapos)
+    self.assertEqual(result['status'], 'pending')
     cfg = self.readFile('etc/opt/slapos/slapos.cfg')
     self.assertIn('master_url = https://[2001:db8::1]:4000\n', cfg)
     self.assertIn('# a comment\n', cfg)
     self.assertIn('interface_name = enp2s0\n', cfg)
+    self.assertEqual(self.runner.commandList(ors_config.BOUTURE_CONFIGURE),
+      [[ors_config.BOUTURE_CONFIGURE]])
+    # Only the slapos node configuration changed: no network reload
+    self.assertEqual(self.runner.commandList('networkctl'), [])
+    self.assertEqual(self.apply(slapos, confirm=result['hash'])['status'],
+      'committed')
+    self.assertEqual(self.api.status()['slapos']['master-url'],
+      'https://[2001:db8::1]:4000')
 
-  def test_bad_master_url(self):
-    for url in ('ftp://x', 'https://x/\n[evil]', 'nothing'):
-      with self.assertRaises(ors_config.ApiError):
-        self.api.slaposApply({'master-url': url})
-
-  def test_certificate(self):
-    cert, key = self.makeCertificate('CERTLOGIN-2-COMP-4657')
-    result = self.api.slaposApply({'certificate': cert, 'key': key})
-    self.assertEqual(result['computer-id'], 'COMP-4657')
-    self.assertIn('CN=CERTLOGIN-2-COMP-4657', result['certificate-subject'])
+  def test_rollback_restores_slapos(self):
+    cfg = self.readFile('etc/opt/slapos/slapos.cfg')
+    cert, key = makeCertificate('CERTLOGIN-2-COMP-4657')
+    result = self.apply({'master-url': 'https://[2001:db8::1]:4000',
+      'certificate': cert, 'key': key})
+    self.assertEqual(result['status'], 'pending')
+    self.assertIn('computer_id = COMP-4657\n',
+      self.readFile('etc/opt/slapos/slapos.cfg'))
+    self.assertEqual(self.readFile('etc/opt/slapos/ssl/key'), key.strip() + '\n')
     mode = os.stat(os.path.join(self.root, 'etc/opt/slapos/ssl/key')).st_mode
     self.assertEqual(mode & 0o777, 0o600)
-    backup = os.path.join(self.root, 'etc/opt/slapos/ors-config-backup')
-    self.assertEqual(len(os.listdir(backup)), 1)
+    self.runner.call_list = []
+    self.api.rollback(result['hash'])
+    self.assertEqual(self.readFile('etc/opt/slapos/slapos.cfg'), cfg)
+    self.assertEqual(self.readFile('etc/opt/slapos/ssl/key').strip(),
+      KEY.strip())
+    self.assertEqual(self.readFile('etc/opt/slapos/ssl/certificate').strip(),
+      CERTIFICATE.strip())
+    self.assertEqual(self.runner.commandList(ors_config.BOUTURE_CONFIGURE),
+      [[ors_config.BOUTURE_CONFIGURE]])
 
-  def test_certificate_key_mismatch(self):
-    cert, _ = self.makeCertificate('CERTLOGIN-2-COMP-2')
-    with self.assertRaisesRegex(ors_config.ApiError, 'do not match'):
-      self.api.slaposApply({'certificate': cert})
+  def test_reboot_restores_slapos(self):
+    cfg = self.readFile('etc/opt/slapos/slapos.cfg')
+    self.apply({'master-url': 'https://[2001:db8::1]:4000'})
+    self.api.restore()
+    self.assertEqual(self.readFile('etc/opt/slapos/slapos.cfg'), cfg)
 
-  def test_certificate_without_computer(self):
-    cert, key = self.makeCertificate('somebody')
-    with self.assertRaisesRegex(ors_config.ApiError, 'COMP-NNNN'):
-      self.api.slaposApply({'certificate': cert, 'key': key})
+  def test_network_and_slapos_share_one_trial(self):
+    result = self.api.apply({'network': STATIC_NETWORK,
+      'slapos': {'master-url': 'https://[2001:db8::1]:4000'}})
+    self.assertEqual(result['status'], 'pending')
+    self.assertEqual(len(self.runner.commandList('systemd-run',
+      '--unit=ors-config-rollback')), 1)
+    self.api.rollback(result['hash'])
+    self.assertIn('master_url = https://slap.example.com/\n',
+      self.readFile('etc/opt/slapos/slapos.cfg'))
+    self.assertFalse(self.exists(
+      'run/systemd/network/05-ors-config-enp2s0.network'))
 
-  def test_garbage_certificate(self):
-    with self.assertRaisesRegex(ors_config.ApiError, 'valid PEM'):
-      self.api.slaposApply({'certificate': 'garbage', 'key': 'garbage'})
+
+class TestStatus(OrsConfigTestCase):
+
+  def test_status(self):
+    status = self.api.status()
+    self.assertNotIn('error', status)
+    self.assertEqual(status['ipv6-mode'], 're6st')
+    self.assertEqual(status['slapos']['computer-id'], 'COMP-1')
+    self.assertIn('CN=CERTLOGIN-1-COMP-1',
+      status['slapos']['certificate-subject'])
 
 
 if __name__ == '__main__':

@@ -4,4 +4,4 @@
 import sys
 sys.path.insert(0, '/opt/ors-config/lib')
 import ors_config
-sys.exit(ors_config.main('network-confirm', sys.argv[1:]))
+sys.exit(ors_config.main('restore', sys.argv[1:]))

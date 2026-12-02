@@ -20,16 +20,15 @@
   - name: Copy ors-config internal commands
     copy: src=lib/{{ item }} dest={{ ors_config_dir }}/lib/{{ item }} owner=root group=root mode=0550
     with_items:
-      - network-confirm
-      - network-restore
-      - network-rollback
+      - confirm
+      - restore
+      - rollback
 
   - name: Copy ors-config commands open to the partitions
     copy: src=bin/{{ item }} dest={{ ors_config_dir }}/{{ item }} owner=root group=root mode=0550
     with_items:
       - status
-      - network-apply
-      - slapos-apply
+      - apply
 
   - name: Create /etc/systemd/network/dhcp.network.d directory
     file: path=/etc/systemd/network/dhcp.network.d state=directory owner=root group=root mode=0755
@@ -38,13 +37,13 @@
   - name: Keep the re6st and slapos addresses when networkd reconfigures dhcp.network
     copy: src=dhcp-keep-configuration.conf dest=/etc/systemd/network/dhcp.network.d/ors-config-keep-configuration.conf owner=root group=root mode=0644
 
-  - name: Install ors-config-network.service
-    copy: src=ors-config-network.service dest=/etc/systemd/system/ors-config-network.service owner=root group=root mode=0644
+  - name: Install ors-config-restore.service
+    copy: src=ors-config-restore.service dest=/etc/systemd/system/ors-config-restore.service owner=root group=root mode=0644
     register: ors_config_unit
 
-  # Enable only: starting the unit now would drop a pending network change
-  - name: Enable ors-config-network.service
-    systemd: name=ors-config-network.service enabled=yes daemon_reload="{{ ors_config_unit.changed }}"
+  # Enable only: starting the unit now would drop a pending change
+  - name: Enable ors-config-restore.service
+    systemd: name=ors-config-restore.service enabled=yes daemon_reload="{{ ors_config_unit.changed }}"
 
   - name: Get the number of partitions
     shell: sed -n 's/^partition_amount *= *\([0-9]*\)/\1/p' /etc/opt/slapos/slapos.cfg

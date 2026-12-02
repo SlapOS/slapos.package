@@ -6,11 +6,14 @@
 #  - unknown fields are refused,
 #  - no value from the request reaches a shell.
 #
-# Network changes follow a "try then confirm" model:
-#  - the committed configuration is kept in /var/lib/ors-config/committed and
-#    copied to /run at boot by ors-config-network.service,
-#  - a new configuration is written to /run only (volatile) and a systemd timer
-#    restores the committed configuration if the user does not confirm it,
+# Changes follow a "try then confirm" model, for the network and the slapos
+# node configuration together:
+#  - the committed configuration is kept in /var/lib/ors-config/committed; the
+#    network part is copied to /run at boot by ors-config-restore.service,
+#  - a new network configuration is written to /run only (volatile), and a
+#    new slapos configuration is written to /etc/opt/slapos,
+#  - a systemd timer restores the committed configuration if the user does not
+#    confirm the new one in time; a reboot restores it too,
 #  - IPv4 DHCP and IPv6 link-local addressing stay enabled on every physical
 #    port, whatever the request.
 #
@@ -191,7 +194,8 @@ class OrsConfig(object):
     caller = os.environ.get('SUDO_USER', 'root')
     with open(self.log_file, 'a') as f:
       f.write('%s %s %s\n' % (
-        datetime.datetime.utcfromtimestamp(self.now()).isoformat(),
+        datetime.datetime.fromtimestamp(self.now(),
+        datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f'),
         caller, message))
 
   # slapos.cfg
@@ -226,11 +230,11 @@ class OrsConfig(object):
     """Return the IPv6 interface of slapos, or raise if it is not physical."""
     interface = self.ipv6Interface()
     if interface == 'lo':
-      raise ApiError('re6st/slapos IPv6 is still on lo;'
-        ' move it to the physical interface first')
+      raise ApiError('re6st and slapos still take the IPv6 addresses from'
+        ' the loopback interface: run the ors-offline playbook first')
     if not self.isPhysicalInterface(interface):
-      raise ApiError('the slapos IPv6 interface %r is not a physical'
-        ' interface' % interface)
+      raise ApiError('the IPv6 interface of slapos is not a network port of'
+        ' the ORS: check slapos.cfg')
     if not os.path.exists(self.path(KEEP_CONFIGURATION_DROPIN)):
       raise ApiError('/%s is missing: run the ors playbook'
         % KEEP_CONFIGURATION_DROPIN)
@@ -249,22 +253,184 @@ class OrsConfig(object):
     os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
     writeAtomic(self.state_file, json.dumps(state, indent=2, sort_keys=True))
 
-  # Network request
-  def normaliseNetworkRequest(self, request):
-    checkKeys('network', request,
-      ('ipv6-mode', 'static-ipv6', 'dns', 'confirm-timeout-minutes',
-       'revision', 'confirm'),
-      ('ipv6-mode',))
-    mode = request['ipv6-mode']
-    if mode not in IPV6_MODE_LIST:
-      raise ApiError('ipv6-mode must be one of %s' % ', '.join(IPV6_MODE_LIST))
-    result = {
-      'ipv6-mode': mode,
-      'revision': checkInt('revision', request.get('revision', 0), 0, 1 << 30),
+  # Stores: /var/lib/ors-config/{committed,pending}
+  #  - request.json: the normalised request, without secrets, source of the hash
+  #  - files.json: the network files below /run/systemd
+  #  - slapos.json: master URL, computer reference, certificate and key
+  def storeFile(self, name, filename):
+    return os.path.join(self.storeDir(name), filename)
+
+  def readStore(self, name):
+    """Return (request, file_dict, slapos) of a store, with None if absent."""
+    request = readFile(self.storeFile(name, 'request.json'))
+    files = readFile(self.storeFile(name, 'files.json'))
+    slapos = readFile(self.storeFile(name, 'slapos.json'))
+    return (json.loads(request) if request else None,
+            json.loads(files) if files else None,
+            json.loads(slapos) if slapos else None)
+
+  def writeStoreFile(self, name, filename, value):
+    os.makedirs(self.storeDir(name), mode=0o700, exist_ok=True)
+    writeAtomic(self.storeFile(name, filename),
+      json.dumps(value, sort_keys=True), 0o600)
+
+  def writeStore(self, name, request, file_dict, slapos):
+    store = self.storeDir(name)
+    if os.path.isdir(store):
+      shutil.rmtree(store)
+    self.writeStoreFile(name, 'request.json', request)
+    self.writeStoreFile(name, 'files.json', file_dict)
+    self.writeStoreFile(name, 'slapos.json', slapos)
+
+  # slapos node configuration
+  def slaposFilePath(self, parser, option):
+    return self.path(parser.get('slapos', option).lstrip('/'))
+
+  def currentSlapos(self):
+    """Return the slapos node configuration that is in the files now."""
+    parser = self.readSlaposConfig()
+    return {
+      'master-url': parser.get('slapos', 'master_url'),
+      'computer-id': parser.get('slapos', 'computer_id'),
+      'certificate': (readFile(self.slaposFilePath(parser, 'cert_file'))
+        or '').strip(),
+      'key': (readFile(self.slaposFilePath(parser, 'key_file')) or '').strip(),
     }
+
+  def committedSlapos(self):
+    """Return the committed slapos node configuration.
+
+    Before the first change, the configuration in the files is the committed
+    one: keep a copy of it, so that a rollback can restore it.
+    """
+    _, _, slapos = self.readStore('committed')
+    if slapos is None:
+      slapos = self.currentSlapos()
+      self.writeStoreFile('committed', 'slapos.json', slapos)
+    return slapos
+
+  def normaliseSlapos(self, request, committed):
+    """Return the slapos configuration to apply. An empty field keeps the
+    committed value."""
+    checkKeys('slapos', request, ('master-url', 'certificate', 'key'))
+    master_url = checkString('slapos.master-url',
+      request.get('master-url', ''), 512)
+    certificate = checkString('slapos.certificate',
+      request.get('certificate', ''), 16384).strip()
+    key = checkString('slapos.key', request.get('key', ''), 16384).strip()
+    if master_url:
+      if any(c.isspace() for c in master_url):
+        raise ApiError('slapos.master-url must not contain spaces')
+      split = urlsplit(master_url)
+      if split.scheme not in ('http', 'https') or not split.netloc:
+        raise ApiError('slapos.master-url must be an http or https URL')
+    slapos = {
+      'master-url': master_url or committed['master-url'],
+      'computer-id': committed['computer-id'],
+      'certificate': certificate or committed['certificate'],
+      'key': key or committed['key'],
+    }
+    if (slapos['certificate'], slapos['key']) != (committed['certificate'],
+                                                  committed['key']):
+      slapos['computer-id'] = self.checkCertificate(slapos['certificate'],
+        slapos['key'])
+    return slapos
+
+  @staticmethod
+  def publicSlapos(slapos):
+    """Return the slapos configuration without the secrets, for the hash."""
+    return {
+      'master-url': slapos['master-url'],
+      'computer-id': slapos['computer-id'],
+      'certificate-sha256': hashlib.sha256(
+        slapos['certificate'].encode()).hexdigest(),
+      'key-sha256': hashlib.sha256(slapos['key'].encode()).hexdigest(),
+    }
+
+  def checkCertificate(self, certificate, key):
+    try:
+      cert_public = self.run([OPENSSL, 'x509', '-noout', '-pubkey'],
+        input=certificate)
+      key_public = self.run([OPENSSL, 'pkey', '-pubout'], input=key)
+    except ApiError:
+      raise ApiError('slapos certificate or key is not a valid PEM')
+    if cert_public.strip() != key_public.strip():
+      raise ApiError('slapos certificate and key do not match')
+    subject = self.run([OPENSSL, 'x509', '-noout', '-subject', '-nameopt',
+      'RFC2253'], input=certificate)
+    common_name = ''
+    for part in subject.strip().split('=', 1)[-1].split(','):
+      if part.startswith('CN='):
+        common_name = part[3:]
+    match = COMPUTER_ID_RE.search(common_name)
+    if not match:
+      raise ApiError('slapos certificate common name %r does not end with a'
+        ' COMP-NNNN computer reference' % common_name)
+    return match.group(1)
+
+  def installSlapos(self, slapos):
+    """Write the slapos node configuration. Return True if a file changed."""
+    current = self.currentSlapos()
+    if current == slapos:
+      return False
+    parser = self.readSlaposConfig()
+    if slapos['certificate'] != current['certificate']:
+      writeAtomic(self.slaposFilePath(parser, 'cert_file'),
+        slapos['certificate'] + '\n', 0o644)
+    if slapos['key'] != current['key']:
+      writeAtomic(self.slaposFilePath(parser, 'key_file'),
+        slapos['key'] + '\n', 0o600)
+    self.setSlaposOption({
+      'master_url': slapos['master-url'],
+      'computer_id': slapos['computer-id'],
+    })
+    self.log('slapos master_url=%s computer_id=%s' % (
+      slapos['master-url'], slapos['computer-id']))
+    # The offline configuration of bouture follows slapos.cfg
+    if os.path.exists(self.path(BOUTURE_CONFIGURE.lstrip('/'))):
+      self.run([BOUTURE_CONFIGURE])
+    return True
+
+  def setSlaposOption(self, option_dict):
+    """Set options of [slapos] in slapos.cfg, keeping the rest of the file."""
+    with open(self.slapos_cfg) as f:
+      line_list = f.read().splitlines()
+    section = None
+    seen = set()
+    end_of_slapos = None
+    for i, line in enumerate(line_list):
+      match = re.match(r'^\[([^\]]+)\]', line)
+      if match:
+        if section == 'slapos':
+          end_of_slapos = i
+        section = match.group(1)
+        continue
+      if section == 'slapos':
+        match = re.match(r'^([A-Za-z_]+)\s*=', line)
+        if match and match.group(1) in option_dict:
+          name = match.group(1)
+          line_list[i] = '%s = %s' % (name, option_dict[name])
+          seen.add(name)
+    if section == 'slapos' and end_of_slapos is None:
+      end_of_slapos = len(line_list)
+    if end_of_slapos is None:
+      raise ApiError('no [slapos] section in %s' % self.slapos_cfg)
+    missing = ['%s = %s' % (k, v) for k, v in sorted(option_dict.items())
+               if k not in seen]
+    line_list[end_of_slapos:end_of_slapos] = missing
+    writeAtomic(self.slapos_cfg, '\n'.join(line_list) + '\n', 0o644)
+
+  # Network
+  def normaliseNetwork(self, request):
+    checkKeys('network', request, ('ipv6-mode', 'static-ipv6', 'dns'))
+    mode = request.get('ipv6-mode', 're6st')
+    if mode not in IPV6_MODE_LIST:
+      raise ApiError('network.ipv6-mode must be one of %s'
+        % ', '.join(IPV6_MODE_LIST))
+    result = {'ipv6-mode': mode}
     if mode == 'static':
       static = request.get('static-ipv6')
-      checkKeys('static-ipv6', static, ('address', 'gateway', 'mtu'),
+      checkKeys('network.static-ipv6', static, ('address', 'gateway', 'mtu'),
         ('address', 'gateway'))
       try:
         interface = ipaddress.IPv6Interface(
@@ -298,11 +464,9 @@ class OrsConfig(object):
         static_result['mtu'] = checkInt('static-ipv6.mtu', static['mtu'],
           MTU_MIN, MTU_MAX)
       result['static-ipv6'] = static_result
-    elif 'static-ipv6' in request:
-      # The panel can send the section while re6st is selected: ignore it.
-      pass
+    # In re6st mode, the panel can send static-ipv6 too: ignore it.
     dns = request.get('dns', {'mode': 'default'})
-    checkKeys('dns', dns, ('mode', 'server-list'), ('mode',))
+    checkKeys('network.dns', dns, ('mode', 'server-list'), ('mode',))
     if dns['mode'] not in DNS_MODE_LIST:
       raise ApiError('dns.mode must be one of %s' % ', '.join(DNS_MODE_LIST))
     dns_result = {'mode': dns['mode']}
@@ -323,17 +487,12 @@ class OrsConfig(object):
     result['dns'] = dns_result
     return result
 
-  @staticmethod
-  def networkHash(normalised):
-    return hashlib.sha256(json.dumps(normalised, sort_keys=True)
-      .encode()).hexdigest()[:12]
-
-  def renderNetwork(self, normalised, interface):
+  def renderNetwork(self, network, interface):
     """Return {relative path below /run/systemd: content}."""
     file_dict = {}
-    use_dns = 'yes' if normalised['dns']['mode'] == 'dhcp' else 'no'
-    if normalised['ipv6-mode'] == 'static':
-      static = normalised['static-ipv6']
+    use_dns = 'yes' if network['dns']['mode'] == 'dhcp' else 'no'
+    if network['ipv6-mode'] == 'static':
+      static = network['static-ipv6']
       link = '\n[Link]\nMTUBytes=%s\n' % static['mtu'] if 'mtu' in static else ''
       file_dict['network/%s%s.network' % (NETWORK_FILE_PREFIX, interface)] = (
         '# Generated by /opt/ors-config. Do not edit.\n'
@@ -351,7 +510,7 @@ class OrsConfig(object):
         '\n[DHCPv4]\n'
         'UseDNS=%(use_dns)s\n'
         % dict(static, interface=interface, link=link, use_dns=use_dns))
-    if normalised['dns']['mode'] == 'dhcp':
+    if network['dns']['mode'] == 'dhcp':
       file_dict['network/%s/%s' % (DHCP_DROPIN_DIR, DNS_DROPIN)] = (
         '# Generated by /opt/ors-config. Do not edit.\n'
         '[Network]\n'
@@ -363,21 +522,21 @@ class OrsConfig(object):
         '# Generated by /opt/ors-config. Do not edit.\n'
         '[Resolve]\n'
         'DNS=\n')
-    elif normalised['dns']['mode'] == 'manual':
+    elif network['dns']['mode'] == 'manual':
       file_dict['resolved.conf.d/%s' % DNS_DROPIN] = (
         '# Generated by /opt/ors-config. Do not edit.\n'
         '[Resolve]\n'
         'DNS=\n'
-        'DNS=%s\n' % ' '.join(normalised['dns']['server-list']))
+        'DNS=%s\n' % ' '.join(network['dns']['server-list']))
     return file_dict
 
-  def networkWarningList(self, normalised):
+  def networkWarningList(self, network):
     warning_list = []
-    if normalised['ipv6-mode'] == 'static':
+    if network['ipv6-mode'] == 'static':
       parser = self.readSlaposConfig()
       prefixshift = int(self.slapformatOption(parser, 'ipv6_prefixshift', 16))
       prefixlen = ipaddress.IPv6Interface(
-        normalised['static-ipv6']['address']).network.prefixlen
+        network['static-ipv6']['address']).network.prefixlen
       longest = requiredPrefixLength(prefixshift)
       if prefixlen > longest:
         warning_list.append(
@@ -386,7 +545,7 @@ class OrsConfig(object):
           % (prefixlen, prefixshift, longest))
     return warning_list
 
-  # Files in /run and in the stores
+  # Files in /run
   def runFilePath(self, relative):
     return self.path('run/systemd', relative)
 
@@ -405,30 +564,18 @@ class OrsConfig(object):
         result.append(relative)
     return result
 
-  def writeStore(self, name, file_dict, normalised):
-    store = self.storeDir(name)
-    if os.path.isdir(store):
-      shutil.rmtree(store)
-    os.makedirs(store, mode=0o700)
-    writeAtomic(os.path.join(store, 'request.json'),
-      json.dumps(normalised, sort_keys=True), 0o600)
-    writeAtomic(os.path.join(store, 'files.json'),
-      json.dumps(file_dict, sort_keys=True), 0o600)
-
-  def readStore(self, name):
-    store = self.storeDir(name)
-    files = readFile(os.path.join(store, 'files.json'))
-    request = readFile(os.path.join(store, 'request.json'))
-    if files is None or request is None:
-      return None, {}
-    return json.loads(request), json.loads(files)
-
   def installRunFiles(self, file_dict):
+    """Write the network files to /run. Return True if a file changed."""
+    changed = False
     for relative in self.managedRunFileList():
       if relative not in file_dict:
         os.unlink(self.runFilePath(relative))
+        changed = True
     for relative, content in file_dict.items():
-      writeAtomic(self.runFilePath(relative), content)
+      if readFile(self.runFilePath(relative)) != content:
+        writeAtomic(self.runFilePath(relative), content)
+        changed = True
+    return changed
 
   def reloadNetwork(self):
     # networkctl reload reconfigures only the interfaces whose .network files
@@ -447,6 +594,34 @@ class OrsConfig(object):
         self.run(['systemctl', 'disable', 're6stnet.service'])
       self.run(['systemctl', 'stop', 're6stnet.service'])
 
+  # Configuration: network and slapos node together
+  def normaliseRequest(self, request):
+    """Return (normalised request without secrets, network, slapos).
+
+    A missing network section keeps the committed network configuration. An
+    empty slapos field keeps the committed value.
+    """
+    checkKeys('request', request,
+      ('network', 'slapos', 'confirm-timeout-minutes', 'revision', 'confirm'))
+    committed_request, _, _ = self.readStore('committed')
+    network = request.get('network')
+    if network is None:
+      network = (committed_request or {}).get('network', {})
+    network = self.normaliseNetwork(network)
+    slapos = self.normaliseSlapos(request.get('slapos') or {},
+      self.committedSlapos())
+    normalised = {
+      'network': network,
+      'slapos': self.publicSlapos(slapos),
+      'revision': checkInt('revision', request.get('revision', 0), 0, 1 << 30),
+    }
+    return normalised, slapos
+
+  @staticmethod
+  def configurationHash(normalised):
+    return hashlib.sha256(json.dumps(normalised, sort_keys=True)
+      .encode()).hexdigest()[:12]
+
   def committedMode(self, state):
     committed = state['committed']
     return committed['ipv6-mode'] if committed else 're6st'
@@ -458,86 +633,88 @@ class OrsConfig(object):
       with contextlib.suppress(ApiError):
         self.run(['systemctl', 'reset-failed', unit])
 
-  def startRollbackTimer(self, network_hash, timeout_minutes):
+  def startRollbackTimer(self, configuration_hash, timeout_minutes):
     self.stopRollbackTimer()
     self.run(['systemd-run', '--unit=' + ROLLBACK_UNIT,
       '--on-active=%dmin' % timeout_minutes,
       '--timer-property=AccuracySec=1s',
-      os.path.join(LIB_DIR, 'network-rollback'), network_hash])
+      os.path.join(LIB_DIR, 'rollback'), configuration_hash])
 
-  # Network commands
-  def networkApply(self, request):
+  def apply(self, request):
     interface = self.checkPrecondition()
     if not isinstance(request, dict):
-      raise ApiError('network request must be an object')
+      raise ApiError('request must be an object')
     confirm = checkString('confirm', request.get('confirm', ''), 64)
     timeout = checkInt('confirm-timeout-minutes',
       request.get('confirm-timeout-minutes', TIMEOUT_DEFAULT),
       TIMEOUT_MIN, TIMEOUT_MAX)
-    normalised = self.normaliseNetworkRequest(request)
-    network_hash = self.networkHash(normalised)
-    warning_list = self.networkWarningList(normalised)
     with self.lock():
+      normalised, slapos = self.normaliseRequest(request)
+      network = normalised['network']
+      configuration_hash = self.configurationHash(normalised)
+      warning_list = self.networkWarningList(network)
+      file_dict = self.renderNetwork(network, interface)
       state = self.readState()
       committed = state['committed']
       pending = state['pending']
-      if committed and committed['hash'] == network_hash:
+      if committed and committed['hash'] == configuration_hash:
         if pending:
           # The user went back to the committed configuration
           self._rollback(state, reject=False)
         status = 'committed'
-      elif pending and pending['hash'] == network_hash:
-        if confirm == network_hash:
-          self._confirm(state, interface)
+      elif pending and pending['hash'] == configuration_hash:
+        if confirm == configuration_hash:
+          self._confirm(state)
           status = 'committed'
         else:
           status = 'pending'
-      elif network_hash in state['rejected-list']:
+      elif configuration_hash in state['rejected-list']:
         status = 'rejected'
-      elif self.isCommittedEquivalent(state, normalised, interface):
+      elif self.isCommittedEquivalent(state, network['ipv6-mode'], file_dict,
+                                      slapos):
         # Same files and same mode as the committed configuration: nothing
         # can break, so commit without a confirmation.
         if pending:
           self._rollback(state, reject=False)
-        self.writeStore('committed',
-          self.renderNetwork(normalised, interface), normalised)
+        self.writeStore('committed', normalised, file_dict, slapos)
         state['committed'] = {
-          'hash': network_hash,
-          'ipv6-mode': normalised['ipv6-mode'],
-          'interface': interface,
+          'hash': configuration_hash,
+          'ipv6-mode': network['ipv6-mode'],
         }
         self.writeState(state)
-        self.log('network-apply %s equivalent to the committed one'
-          % network_hash)
+        self.log('apply %s equivalent to the committed one'
+          % configuration_hash)
         status = 'committed'
       else:
-        file_dict = self.renderNetwork(normalised, interface)
-        self.writeStore('pending', file_dict, normalised)
+        self.writeStore('pending', normalised, file_dict, slapos)
         state['pending'] = {
-          'hash': network_hash,
-          'ipv6-mode': normalised['ipv6-mode'],
-          'interface': interface,
+          'hash': configuration_hash,
+          'ipv6-mode': network['ipv6-mode'],
           'deadline': int(self.now()) + timeout * 60,
         }
         self.writeState(state)
-        self.log('network-apply %s %s' % (network_hash, json.dumps(normalised,
-          sort_keys=True)))
-        self.startRollbackTimer(network_hash, timeout)
-        self.installRunFiles(file_dict)
-        self.reloadNetwork()
-        self.setRe6st(normalised['ipv6-mode'], persistent=False)
+        self.log('apply %s %s' % (configuration_hash,
+          json.dumps(normalised, sort_keys=True)))
+        self.startRollbackTimer(configuration_hash, timeout)
+        self.installConfiguration(file_dict, slapos, network['ipv6-mode'])
         status = 'pending'
-    return self.networkResult(network_hash, status, warning_list)
+    return self.applyResult(configuration_hash, status, warning_list)
 
-  def isCommittedEquivalent(self, state, normalised, interface):
-    _, committed_file_dict = self.readStore('committed')
-    return self.committedMode(state) == normalised['ipv6-mode'] and \
-      committed_file_dict == self.renderNetwork(normalised, interface)
+  def installConfiguration(self, file_dict, slapos, mode):
+    if self.installRunFiles(file_dict):
+      self.reloadNetwork()
+    self.setRe6st(mode, persistent=False)
+    self.installSlapos(slapos)
 
-  def networkResult(self, network_hash, status, warning_list):
+  def isCommittedEquivalent(self, state, mode, file_dict, slapos):
+    _, committed_file_dict, committed_slapos = self.readStore('committed')
+    return self.committedMode(state) == mode and \
+      (committed_file_dict or {}) == file_dict and committed_slapos == slapos
+
+  def applyResult(self, configuration_hash, status, warning_list):
     state = self.readState()
     result = {
-      'hash': network_hash,
+      'hash': configuration_hash,
       'status': status,
       'warning-list': warning_list,
     }
@@ -546,186 +723,89 @@ class OrsConfig(object):
     elif status == 'rejected':
       result['warning-list'] = warning_list + [
         'configuration %s was rolled back because it was not confirmed in'
-        ' time; change it or increase revision to try again' % network_hash]
+        ' time; change it or increase revision to try again'
+        % configuration_hash]
     return result
 
-  def _confirm(self, state, interface):
+  def _confirm(self, state):
     pending = state['pending']
     previous_mode = self.committedMode(state)
     self.stopRollbackTimer()
-    request, file_dict = self.readStore('pending')
-    self.writeStore('committed', file_dict, request)
+    request, file_dict, slapos = self.readStore('pending')
+    self.writeStore('committed', request, file_dict, slapos)
+    shutil.rmtree(self.storeDir('pending'))
     state['committed'] = {
       'hash': pending['hash'],
       'ipv6-mode': pending['ipv6-mode'],
-      'interface': pending['interface'],
     }
     state['pending'] = None
     self.writeState(state)
-    self.log('network-confirm %s' % pending['hash'])
+    self.log('confirm %s' % pending['hash'])
     self.setRe6st(pending['ipv6-mode'], persistent=True)
     if previous_mode != pending['ipv6-mode'] or pending['ipv6-mode'] == 'static':
       # The partitions take their IPv6 addresses from the new prefix
       self.run(['systemd-run', '--unit=%s-%d' % (FORMAT_UNIT, self.now()),
         '--no-block', SLAPOS_BIN, 'node', 'format', '--now'])
 
-  def networkConfirm(self, network_hash):
-    interface = self.checkPrecondition()
+  def confirm(self, configuration_hash):
+    self.checkPrecondition()
     with self.lock():
       state = self.readState()
       pending = state['pending']
-      if not pending or pending['hash'] != network_hash:
-        raise ApiError('%s is not the pending configuration' % network_hash)
-      self._confirm(state, interface)
-    return {'hash': network_hash, 'status': 'committed'}
+      if not pending or pending['hash'] != configuration_hash:
+        raise ApiError('%s is not the pending configuration'
+          % configuration_hash)
+      self._confirm(state)
+    return {'hash': configuration_hash, 'status': 'committed'}
 
-  def networkRollback(self, network_hash):
+  def rollback(self, configuration_hash):
     with self.lock():
       state = self.readState()
       pending = state['pending']
-      if not pending or pending['hash'] != network_hash:
-        return {'hash': network_hash, 'status': 'not-pending'}
+      if not pending or pending['hash'] != configuration_hash:
+        return {'hash': configuration_hash, 'status': 'not-pending'}
       # This runs inside the rollback unit: do not stop it
       self._rollback(state, reject=True, stop_timer=False)
-    return {'hash': network_hash, 'status': 'rejected'}
+    return {'hash': configuration_hash, 'status': 'rejected'}
 
   def _rollback(self, state, reject, stop_timer=True):
-    pending = state['pending']
-    network_hash = pending['hash']
+    configuration_hash = state['pending']['hash']
     if stop_timer:
       self.stopRollbackTimer()
-    self.restoreCommitted(state)
     state['pending'] = None
     if reject:
-      rejected_list = [h for h in state['rejected-list'] if h != network_hash]
-      state['rejected-list'] = (rejected_list + [network_hash])[-MAX_REJECTED:]
+      rejected_list = [h for h in state['rejected-list']
+                       if h != configuration_hash]
+      state['rejected-list'] = (rejected_list
+        + [configuration_hash])[-MAX_REJECTED:]
     self.writeState(state)
-    self.log('network-rollback %s reject=%s' % (network_hash, reject))
-    self.reloadNetwork()
-    self.setRe6st(self.committedMode(state), persistent=False)
+    self.log('rollback %s reject=%s' % (configuration_hash, reject))
+    _, file_dict, _ = self.readStore('committed')
+    self.installConfiguration(file_dict or {}, self.committedSlapos(),
+      self.committedMode(state))
 
-  def restoreCommitted(self, state):
-    _, file_dict = self.readStore('committed')
-    self.installRunFiles(file_dict)
-
-  def networkRestore(self):
-    """Copy the committed configuration to /run. Run at boot."""
+  def restore(self):
+    """Restore the committed configuration. Run at boot, before networkd."""
     with self.lock():
       state = self.readState()
-      self.restoreCommitted(state)
+      _, file_dict, _ = self.readStore('committed')
+      self.installRunFiles(file_dict or {})
       if state['pending']:
         # A reboot cancels the pending configuration
+        self.log('restore: drop pending %s' % state['pending']['hash'])
         state['pending'] = None
         self.writeState(state)
+        self.installSlapos(self.committedSlapos())
     return {'status': 'restored'}
 
-  # slapos node configuration
-  def slaposApply(self, request):
-    checkKeys('slapos', request, ('master-url', 'certificate', 'key'))
-    master_url = checkString('master-url', request.get('master-url', ''), 512)
-    certificate = checkString('certificate', request.get('certificate', ''),
-      16384).strip()
-    key = checkString('key', request.get('key', ''), 16384).strip()
-    if master_url:
-      if any(c.isspace() for c in master_url):
-        raise ApiError('master-url must not contain spaces')
-      split = urlsplit(master_url)
-      if split.scheme not in ('http', 'https') or not split.netloc:
-        raise ApiError('master-url must be an http or https URL')
-    with self.lock():
-      parser = self.readSlaposConfig()
-      cert_path = self.path(parser.get('slapos', 'cert_file').lstrip('/'))
-      key_path = self.path(parser.get('slapos', 'key_file').lstrip('/'))
-      current_url = parser.get('slapos', 'master_url')
-      current_cert = (readFile(cert_path) or '').strip()
-      current_key = (readFile(key_path) or '').strip()
-      new_url = master_url or current_url
-      new_cert = certificate or current_cert
-      new_key = key or current_key
-      if (new_url, new_cert, new_key) == (current_url, current_cert,
-                                          current_key):
-        return self.slaposResult('unchanged')
-      computer_id = parser.get('slapos', 'computer_id')
-      if new_cert != current_cert or new_key != current_key:
-        computer_id = self.checkCertificate(new_cert, new_key)
-      backup = self.path('etc/opt/slapos/ors-config-backup',
-        datetime.datetime.utcfromtimestamp(self.now()).strftime(
-          '%Y%m%dT%H%M%S'))
-      os.makedirs(backup, mode=0o700, exist_ok=True)
-      for path in (self.slapos_cfg, cert_path, key_path):
-        if os.path.exists(path):
-          shutil.copy2(path, backup)
-      if new_cert != current_cert:
-        writeAtomic(cert_path, new_cert + '\n', 0o644)
-      if new_key != current_key:
-        writeAtomic(key_path, new_key + '\n', 0o600)
-      self.setSlaposOption({'master_url': new_url, 'computer_id': computer_id})
-      self.log('slapos-apply master_url=%s computer_id=%s backup=%s' % (
-        new_url, computer_id, backup))
-      bouture_configure = self.path(BOUTURE_CONFIGURE.lstrip('/'))
-      if os.path.exists(bouture_configure):
-        self.run([BOUTURE_CONFIGURE])
-    return self.slaposResult('changed')
-
-  def checkCertificate(self, certificate, key):
-    try:
-      cert_public = self.run([OPENSSL, 'x509', '-noout', '-pubkey'],
-        input=certificate)
-      key_public = self.run([OPENSSL, 'pkey', '-pubout'], input=key)
-    except ApiError:
-      raise ApiError('certificate or key is not a valid PEM')
-    if cert_public.strip() != key_public.strip():
-      raise ApiError('certificate and key do not match')
-    subject = self.run([OPENSSL, 'x509', '-noout', '-subject', '-nameopt',
-      'RFC2253'], input=certificate)
-    common_name = ''
-    for part in subject.strip().split('=', 1)[-1].split(','):
-      if part.startswith('CN='):
-        common_name = part[3:]
-    match = COMPUTER_ID_RE.search(common_name)
-    if not match:
-      raise ApiError('certificate common name %r does not end with a'
-        ' COMP-NNNN computer reference' % common_name)
-    return match.group(1)
-
-  def setSlaposOption(self, option_dict):
-    """Set options of [slapos] in slapos.cfg, keeping the rest of the file."""
-    with open(self.slapos_cfg) as f:
-      line_list = f.read().splitlines()
-    section = None
-    seen = set()
-    end_of_slapos = None
-    for i, line in enumerate(line_list):
-      match = re.match(r'^\[([^\]]+)\]', line)
-      if match:
-        if section == 'slapos':
-          end_of_slapos = i
-        section = match.group(1)
-        continue
-      if section == 'slapos':
-        match = re.match(r'^([A-Za-z_]+)\s*=', line)
-        if match and match.group(1) in option_dict:
-          name = match.group(1)
-          line_list[i] = '%s = %s' % (name, option_dict[name])
-          seen.add(name)
-    if section == 'slapos' and end_of_slapos is None:
-      end_of_slapos = len(line_list)
-    if end_of_slapos is None:
-      raise ApiError('no [slapos] section in %s' % self.slapos_cfg)
-    missing = ['%s = %s' % (k, v) for k, v in sorted(option_dict.items())
-               if k not in seen]
-    line_list[end_of_slapos:end_of_slapos] = missing
-    writeAtomic(self.slapos_cfg, '\n'.join(line_list) + '\n', 0o644)
-
-  def slaposResult(self, status):
+  # Status
+  def slaposStatus(self):
     parser = self.readSlaposConfig()
     result = {
-      'status': status,
       'master-url': parser.get('slapos', 'master_url'),
       'computer-id': parser.get('slapos', 'computer_id'),
     }
-    certificate = readFile(self.path(
-      parser.get('slapos', 'cert_file').lstrip('/')))
+    certificate = readFile(self.slaposFilePath(parser, 'cert_file'))
     if certificate:
       with contextlib.suppress(ApiError):
         result['certificate-subject'] = self.run([OPENSSL, 'x509', '-noout',
@@ -735,22 +815,20 @@ class OrsConfig(object):
           '-noout', '-enddate'], input=certificate).strip().split('=', 1)[-1]
     return result
 
-  # Status
   def status(self):
     result = {}
     try:
-      result['ipv6-interface'] = self.checkPrecondition()
+      self.checkPrecondition()
     except ApiError as e:
       result['error'] = str(e)
-      result['ipv6-interface'] = self.ipv6Interface()
     state = self.readState()
     result['ipv6-mode'] = self.committedMode(state)
     result['committed-hash'] = (state['committed'] or {}).get('hash', '')
     result['pending'] = state['pending']
     result['rejected-hash-list'] = state['rejected-list']
-    committed_request, _ = self.readStore('committed')
-    result['dns-mode'] = (committed_request or {}).get('dns', {}).get(
-      'mode', 'default')
+    committed_request, _, _ = self.readStore('committed')
+    result['dns-mode'] = (committed_request or {}).get('network', {}).get(
+      'dns', {}).get('mode', 'default')
     for name in ('is-active', 'is-enabled'):
       try:
         value = self.run(['systemctl', name, 're6stnet.service']).strip()
@@ -758,12 +836,12 @@ class OrsConfig(object):
         value = str(e).rsplit(':', 1)[-1].strip() or 'unknown'
       result['re6stnet-' + name] = value
     interface_list = self.physicalInterfaceList()
-    address_dict = {}
+    port_dict = {}
     try:
       for link in json.loads(self.run(['ip', '-j', 'address', 'show'])):
         if link.get('ifname') in interface_list:
-          address_dict[link['ifname']] = {
-            'state': link.get('operstate'),
+          port_dict[link['ifname']] = {
+            'carrier': 'LOWER_UP' in link.get('flags', []),
             'mtu': link.get('mtu'),
             'address-list': ['%s/%s' % (a['local'], a['prefixlen'])
               for a in link.get('addr_info', [])
@@ -771,23 +849,23 @@ class OrsConfig(object):
           }
     except (ApiError, ValueError) as e:
       result.setdefault('warning-list', []).append(str(e))
-    result['interface-dict'] = address_dict
+    result['port-dict'] = port_dict
     route_list = []
     for family in ('-4', '-6'):
       with contextlib.suppress(ApiError, ValueError):
         for route in json.loads(self.run(['ip', '-j', family, 'route', 'show',
                                           'default'])):
-          source = route.get('from')
-          route_list.append('%s%s via %s dev %s' % (route.get('dst'),
-            ' from %s' % source if source else '',
-            route.get('gateway', '-'), route.get('dev', '-')))
+          route_list.append({
+            'from': route.get('from', ''),
+            'gateway': route.get('gateway', ''),
+            'dev': route.get('dev', ''),
+          })
     result['default-route-list'] = route_list
     resolv = readFile(self.path('run/systemd/resolve/resolv.conf'), '')
     result['dns-server-list'] = [line.split()[1]
       for line in resolv.splitlines()
       if line.startswith('nameserver') and len(line.split()) > 1]
-    result['slapos'] = self.slaposResult('current')
-    del result['slapos']['status']
+    result['slapos'] = self.slaposStatus()
     return result
 
 
@@ -808,22 +886,20 @@ def main(command, argv=None):
   try:
     if command == 'status':
       result = api.status()
-    elif command == 'network-apply':
-      result = api.networkApply(readRequest())
-    elif command == 'slapos-apply':
-      result = api.slaposApply(readRequest())
-    elif command in ('network-confirm', 'network-rollback'):
+    elif command == 'apply':
+      result = api.apply(readRequest())
+    elif command in ('confirm', 'rollback'):
       parser = argparse.ArgumentParser(prog=command)
       parser.add_argument('hash')
       args = parser.parse_args(argv)
       if not re.match(r'^[0-9a-f]{12}$', args.hash):
         raise ApiError('invalid hash')
-      if command == 'network-confirm':
-        result = api.networkConfirm(args.hash)
+      if command == 'confirm':
+        result = api.confirm(args.hash)
       else:
-        result = api.networkRollback(args.hash)
-    elif command == 'network-restore':
-      result = api.networkRestore()
+        result = api.rollback(args.hash)
+    elif command == 'restore':
+      result = api.restore()
     else:
       raise ApiError('unknown command %s' % command)
   except ApiError as e:
