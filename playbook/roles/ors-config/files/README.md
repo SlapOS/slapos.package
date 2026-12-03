@@ -57,7 +57,8 @@ it is `lo`.
   "slapos": {
     "master-url": "https://slap.example.com/",
     "certificate": "-----BEGIN CERTIFICATE-----...",
-    "key": "-----BEGIN PRIVATE KEY-----..."
+    "key": "-----BEGIN PRIVATE KEY-----...",
+    "ca-certificate": "-----BEGIN CERTIFICATE-----..."
   },
   "confirm-timeout-minutes": 10,
   "revision": 0,
@@ -76,12 +77,20 @@ it is `lo`.
     - `default` keeps the DNS servers of `/etc/systemd/resolved.conf`.
     - `dhcp` uses the DNS servers that DHCP gives.
     - `manual` uses `server-list`, in this order of priority.
-- `slapos` (an empty or missing field keeps the committed value):
+- `slapos`:
+  - An empty or missing `master-url`, `certificate` or `key` keeps the
+    committed value.
   - The certificate and the key must match. The common name of the certificate
     must end with the computer reference (`COMP-NNNN`). The command writes this
     reference to `computer_id`.
   - When `/opt/bouture/bouture_configure` exists, the command runs it after a
     change, so that the offline configuration follows `slapos.cfg`.
+  - `ca-certificate` has the root CA certificates (PEM, at most 10) of a
+    private deployment. Each certificate must be a CA certificate. The command
+    puts them in `/usr/local/share/ca-certificates/ors-config/` and runs
+    `update-ca-certificates`, so the certificate store of the system has
+    them. The field gives the full list: an empty value removes the root CA
+    certificates of ors-config, and a missing field keeps them.
 
 The command computes one hash of the network and slapos configuration. The
 hash uses the values that the command applies, so an empty certificate gives
@@ -116,6 +125,34 @@ prefix.
 If a new master URL or certificate does not work, the ORS cannot get the
 confirmation from the master. The timer then restores the committed slapos
 configuration.
+
+## Root CA certificates
+
+The SlapOS software releases have their own CA certificates: OpenSSL and the
+certifi package of python requests do not read the certificate store of the
+system. The playbook adds these variables to `/etc/cron.d/slapos-node`:
+
+```
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+```
+
+The slapos node gives its environment to buildout, to the promises and to
+supervisord, so the partitions use the certificate store of the system. A
+supervisord that is already running gets the variables after a reboot.
+
+The slapos node checks the certificate of the master with python requests
+(slapos.core merge request 947). `master_ca_file` is not implemented in
+slapos.core, so `REQUESTS_CA_BUNDLE` is the way to give a private root CA to
+the slapos node. The root CA is also for the other HTTPS connections:
+software release downloads, promises, frontends.
+
+A root CA change is part of the trial: if the slapos node cannot connect to
+the master after the change, the ORS cannot get the confirmation and the
+previous root CA certificates come back.
 
 ## Internal commands (root only)
 

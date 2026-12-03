@@ -36,10 +36,11 @@ STATIC_NETWORK = {
 STATIC_REQUEST = {'network': STATIC_NETWORK}
 
 
-def makeCertificate(common_name):
+def makeCertificate(common_name, ca=False):
   d = tempfile.mkdtemp()
   try:
     subprocess.check_call(['openssl', 'req', '-x509', '-newkey', 'rsa:2048',
+      '-addext', 'basicConstraints=critical,CA:%s' % ('TRUE' if ca else 'FALSE'),
       '-nodes', '-subj', '/O=Test/CN=' + common_name, '-days', '1',
       '-keyout', os.path.join(d, 'key'), '-out', os.path.join(d, 'cert')],
       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -50,6 +51,8 @@ def makeCertificate(common_name):
 
 
 CERTIFICATE, KEY = makeCertificate('CERTLOGIN-1-COMP-1')
+ROOT_CA, _ = makeCertificate('Private Root CA', ca=True)
+OTHER_ROOT_CA, _ = makeCertificate('Other Root CA', ca=True)
 
 
 class FakeRunner(object):
@@ -457,6 +460,97 @@ class TestSlapos(OrsConfigTestCase):
       self.readFile('etc/opt/slapos/slapos.cfg'))
     self.assertFalse(self.exists(
       'run/systemd/network/05-ors-config-enp2s0.network'))
+
+
+class TestCaCertificate(OrsConfigTestCase):
+
+  ca_dir = 'usr/local/share/ca-certificates/ors-config'
+
+  def apply(self, ca, **kw):
+    return self.api.apply(dict({'slapos': {'ca-certificate': ca}}, **kw))
+
+  def caFileList(self):
+    try:
+      return sorted(os.listdir(os.path.join(self.root, self.ca_dir)))
+    except OSError:
+      return []
+
+  def updateCount(self):
+    return len(self.runner.commandList(ors_config.UPDATE_CA_CERTIFICATES))
+
+  def test_pending_confirm_and_remove(self):
+    cfg = self.readFile('etc/opt/slapos/slapos.cfg')
+    result = self.apply(ROOT_CA + OTHER_ROOT_CA)
+    self.assertEqual(result['status'], 'pending')
+    self.assertEqual(self.caFileList(), ['0.crt', '1.crt'])
+    self.assertEqual(self.readFile(self.ca_dir + '/0.crt'),
+      ROOT_CA.strip() + '\n')
+    self.assertEqual(self.updateCount(), 1)
+    # Only the root CA changed: slapos.cfg and bouture stay the same
+    self.assertEqual(self.readFile('etc/opt/slapos/slapos.cfg'), cfg)
+    self.assertEqual(self.runner.commandList(ors_config.BOUTURE_CONFIGURE), [])
+    self.assertEqual(self.runner.commandList('networkctl'), [])
+    self.assertEqual(self.apply(ROOT_CA + OTHER_ROOT_CA,
+      confirm=result['hash'])['status'], 'committed')
+    self.assertEqual(self.api.status()['slapos'][
+      'ca-certificate-subject-list'],
+      ['CN=Private Root CA,O=Test', 'CN=Other Root CA,O=Test'])
+    # Same root CA again: nothing to do
+    self.runner.call_list = []
+    self.assertEqual(self.apply(ROOT_CA + OTHER_ROOT_CA)['status'],
+      'committed')
+    self.assertEqual(self.updateCount(), 0)
+    # Empty: remove the root CA certificates
+    result = self.apply('')
+    self.assertEqual(result['status'], 'pending')
+    self.assertEqual(self.caFileList(), [])
+    self.assertEqual(self.updateCount(), 1)
+
+  def test_missing_field_keeps_the_committed_list(self):
+    result = self.apply(ROOT_CA)
+    self.apply(ROOT_CA, confirm=result['hash'])
+    self.assertEqual(self.api.apply({'slapos': {}})['hash'], result['hash'])
+    self.assertEqual(self.api.apply({'network': {}})['hash'], result['hash'])
+    self.assertEqual(self.caFileList(), ['0.crt'])
+
+  def test_rollback(self):
+    result = self.apply(ROOT_CA)
+    self.assertEqual(self.caFileList(), ['0.crt'])
+    self.api.rollback(result['hash'])
+    self.assertEqual(self.caFileList(), [])
+    self.assertEqual(self.updateCount(), 2)
+
+  def test_reboot_restores(self):
+    self.apply(ROOT_CA)
+    self.api.restore()
+    self.assertEqual(self.caFileList(), [])
+
+  def test_in_the_hash(self):
+    a = self.apply(ROOT_CA)['hash']
+    b = self.apply(OTHER_ROOT_CA)['hash']
+    self.assertNotEqual(a, b)
+
+  def test_duplicate(self):
+    self.apply(ROOT_CA + '\n' + ROOT_CA)
+    self.assertEqual(self.caFileList(), ['0.crt'])
+
+  def assertRefused(self, ca, message):
+    with self.assertRaisesRegex(ors_config.ApiError, message):
+      self.apply(ca)
+    self.assertEqual(self.caFileList(), [])
+    self.assertEqual(self.updateCount(), 0)
+
+  def test_not_a_ca(self):
+    self.assertRefused(CERTIFICATE, 'not a CA certificate')
+
+  def test_not_pem(self):
+    self.assertRefused('garbage', 'only PEM certificates')
+    self.assertRefused(ROOT_CA + KEY, 'only PEM certificates')
+    self.assertRefused('-----BEGIN CERTIFICATE-----\nAAAA\n'
+      '-----END CERTIFICATE-----', 'invalid PEM certificate')
+
+  def test_too_many(self):
+    self.assertRefused(ROOT_CA * 11, 'at most 10')
 
 
 class TestStatus(OrsConfigTestCase):

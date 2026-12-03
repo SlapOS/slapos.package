@@ -59,6 +59,14 @@ TIMEOUT_MIN, TIMEOUT_MAX, TIMEOUT_DEFAULT = 2, 60, 10
 MTU_MIN, MTU_MAX = 1280, 9000
 IFNAME_RE = re.compile(r'^[A-Za-z0-9_.-]{1,15}$')
 COMPUTER_ID_RE = re.compile(r'(COMP-[0-9]+)$')
+# Root CA certificates for the slapos node and the system. The playbook makes
+# the SlapOS software releases use the certificate store of the system.
+CA_DIR = 'usr/local/share/ca-certificates/ors-config'
+CA_FILE_RE = re.compile(r'^[0-9]+\.crt$')
+UPDATE_CA_CERTIFICATES = '/usr/sbin/update-ca-certificates'
+MAX_CA_CERTIFICATE = 10
+PEM_CERTIFICATE_RE = re.compile(r'-----BEGIN CERTIFICATE-----\s*'
+  r'[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----')
 
 
 class ApiError(Exception):
@@ -286,6 +294,16 @@ class OrsConfig(object):
   def slaposFilePath(self, parser, option):
     return self.path(parser.get('slapos', option).lstrip('/'))
 
+  def currentCaCertificateList(self):
+    """Return the root CA certificates that ors-config installed."""
+    try:
+      name_list = os.listdir(self.path(CA_DIR))
+    except OSError:
+      return []
+    return [readFile(self.path(CA_DIR, name)).strip()
+            for name in sorted(name_list, key=lambda n: (len(n), n))
+            if CA_FILE_RE.match(name)]
+
   def currentSlapos(self):
     """Return the slapos node configuration that is in the files now."""
     parser = self.readSlaposConfig()
@@ -295,6 +313,7 @@ class OrsConfig(object):
       'certificate': (readFile(self.slaposFilePath(parser, 'cert_file'))
         or '').strip(),
       'key': (readFile(self.slaposFilePath(parser, 'key_file')) or '').strip(),
+      'ca-certificate-list': self.currentCaCertificateList(),
     }
 
   def committedSlapos(self):
@@ -307,12 +326,19 @@ class OrsConfig(object):
     if slapos is None:
       slapos = self.currentSlapos()
       self.writeStoreFile('committed', 'slapos.json', slapos)
+    slapos.setdefault('ca-certificate-list', [])
     return slapos
 
   def normaliseSlapos(self, request, committed):
-    """Return the slapos configuration to apply. An empty field keeps the
-    committed value."""
-    checkKeys('slapos', request, ('master-url', 'certificate', 'key'))
+    """Return the slapos configuration to apply.
+
+    An empty master URL, certificate or key keeps the committed value. The
+    root CA certificates are public and the local slapproxy gets them too, so
+    ca-certificate gives the full list: empty means no root CA of ors-config,
+    and a missing field keeps the committed list.
+    """
+    checkKeys('slapos', request,
+      ('master-url', 'certificate', 'key', 'ca-certificate'))
     master_url = checkString('slapos.master-url',
       request.get('master-url', ''), 512)
     certificate = checkString('slapos.certificate',
@@ -329,12 +355,40 @@ class OrsConfig(object):
       'computer-id': committed['computer-id'],
       'certificate': certificate or committed['certificate'],
       'key': key or committed['key'],
+      'ca-certificate-list': committed['ca-certificate-list'],
     }
+    if 'ca-certificate' in request:
+      slapos['ca-certificate-list'] = self.normaliseCaCertificate(checkString(
+        'slapos.ca-certificate', request['ca-certificate'], 32768))
     if (slapos['certificate'], slapos['key']) != (committed['certificate'],
                                                   committed['key']):
       slapos['computer-id'] = self.checkCertificate(slapos['certificate'],
         slapos['key'])
     return slapos
+
+  def normaliseCaCertificate(self, text):
+    """Return the list of PEM root CA certificates in text."""
+    pem_list = PEM_CERTIFICATE_RE.findall(text)
+    if PEM_CERTIFICATE_RE.sub('', text).strip():
+      raise ApiError('slapos.ca-certificate must contain only PEM'
+        ' certificates')
+    if len(pem_list) > MAX_CA_CERTIFICATE:
+      raise ApiError('slapos.ca-certificate must contain at most %s'
+        ' certificates' % MAX_CA_CERTIFICATE)
+    result = []
+    for pem in pem_list:
+      try:
+        normalised = self.run([OPENSSL, 'x509'], input=pem).strip()
+        constraint = self.run([OPENSSL, 'x509', '-noout', '-ext',
+          'basicConstraints'], input=pem)
+      except ApiError:
+        raise ApiError('slapos.ca-certificate: invalid PEM certificate')
+      if 'CA:TRUE' not in constraint:
+        raise ApiError('slapos.ca-certificate: a certificate is not a CA'
+          ' certificate')
+      if normalised not in result:
+        result.append(normalised)
+    return result
 
   @staticmethod
   def publicSlapos(slapos):
@@ -345,6 +399,8 @@ class OrsConfig(object):
       'certificate-sha256': hashlib.sha256(
         slapos['certificate'].encode()).hexdigest(),
       'key-sha256': hashlib.sha256(slapos['key'].encode()).hexdigest(),
+      'ca-certificate-sha256-list': [hashlib.sha256(c.encode()).hexdigest()
+        for c in slapos['ca-certificate-list']],
     }
 
   def checkCertificate(self, certificate, key):
@@ -373,23 +429,43 @@ class OrsConfig(object):
     current = self.currentSlapos()
     if current == slapos:
       return False
-    parser = self.readSlaposConfig()
-    if slapos['certificate'] != current['certificate']:
-      writeAtomic(self.slaposFilePath(parser, 'cert_file'),
-        slapos['certificate'] + '\n', 0o644)
-    if slapos['key'] != current['key']:
-      writeAtomic(self.slaposFilePath(parser, 'key_file'),
-        slapos['key'] + '\n', 0o600)
-    self.setSlaposOption({
-      'master_url': slapos['master-url'],
-      'computer_id': slapos['computer-id'],
-    })
-    self.log('slapos master_url=%s computer_id=%s' % (
-      slapos['master-url'], slapos['computer-id']))
-    # The offline configuration of bouture follows slapos.cfg
-    if os.path.exists(self.path(BOUTURE_CONFIGURE.lstrip('/'))):
-      self.run([BOUTURE_CONFIGURE])
+    if slapos['ca-certificate-list'] != current['ca-certificate-list']:
+      self.installCaCertificateList(slapos['ca-certificate-list'])
+    node_key_list = ('master-url', 'computer-id', 'certificate', 'key')
+    if any(slapos[k] != current[k] for k in node_key_list):
+      parser = self.readSlaposConfig()
+      if slapos['certificate'] != current['certificate']:
+        writeAtomic(self.slaposFilePath(parser, 'cert_file'),
+          slapos['certificate'] + '\n', 0o644)
+      if slapos['key'] != current['key']:
+        writeAtomic(self.slaposFilePath(parser, 'key_file'),
+          slapos['key'] + '\n', 0o600)
+      self.setSlaposOption({
+        'master_url': slapos['master-url'],
+        'computer_id': slapos['computer-id'],
+      })
+      self.log('slapos master_url=%s computer_id=%s' % (
+        slapos['master-url'], slapos['computer-id']))
+      # The offline configuration of bouture follows slapos.cfg
+      if os.path.exists(self.path(BOUTURE_CONFIGURE.lstrip('/'))):
+        self.run([BOUTURE_CONFIGURE])
     return True
+
+  def installCaCertificateList(self, ca_list):
+    """Install the root CA certificates in the certificate store of the
+    system, as /usr/local/share/ca-certificates/ors-config/<n>.crt."""
+    ca_dir = self.path(CA_DIR)
+    os.makedirs(ca_dir, mode=0o755, exist_ok=True)
+    for name in os.listdir(ca_dir):
+      if CA_FILE_RE.match(name):
+        os.unlink(os.path.join(ca_dir, name))
+    for i, pem in enumerate(ca_list):
+      writeAtomic(os.path.join(ca_dir, '%s.crt' % i), pem + '\n', 0o644)
+    # Without --fresh, update-ca-certificates also removes the links of the
+    # certificates that are not there anymore.
+    self.run([UPDATE_CA_CERTIFICATES])
+    self.log('ca-certificate %s' % ' '.join(
+      hashlib.sha256(c.encode()).hexdigest()[:12] for c in ca_list))
 
   def setSlaposOption(self, option_dict):
     """Set options of [slapos] in slapos.cfg, keeping the rest of the file."""
@@ -813,6 +889,13 @@ class OrsConfig(object):
           ).strip().split('=', 1)[-1]
         result['certificate-not-after'] = self.run([OPENSSL, 'x509',
           '-noout', '-enddate'], input=certificate).strip().split('=', 1)[-1]
+    ca_subject_list = []
+    for pem in self.currentCaCertificateList():
+      with contextlib.suppress(ApiError):
+        ca_subject_list.append(self.run([OPENSSL, 'x509', '-noout',
+          '-subject', '-nameopt', 'RFC2253'], input=pem
+          ).strip().split('=', 1)[-1])
+    result['ca-certificate-subject-list'] = ca_subject_list
     return result
 
   def status(self):
