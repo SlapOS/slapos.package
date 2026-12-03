@@ -3,12 +3,12 @@
   connection: local
 
   vars:
-    software_release_url: https://lab.nexedi.com/nexedi/slapos/raw/1.0.364.2/software/slapos-master/software.cfg
+    software_release_url: https://lab.nexedi.com/nexedi/slapos/-/raw/1.0.533/software/slapos-master/software-py3.cfg
     bt5_list: erp5_full_text_myisam_catalog slapos_configurator
     startup_playbook_id: slapos-master-standalone.yml
     playbook_name: slapos-master
     request_instance_template: request-slapos-master.j2
-    request_frontend_template: request-slapos-master-frontend.j2
+    request_frontend_template: request-frontend-master.j2
     backend_instance_reference: instance-of-slapos-master
 
   pre_tasks:
@@ -21,7 +21,7 @@
 
   tasks:
     - name: Create firewall script for slapos master
-      template: src=roles/standalone-shared/templates/setup-firewall-direct.j2 dest=/tmp/playbook-firewall-setup-{{ playbook_name }}-service mode=0700
+      template: src=roles/standalone-shared/templates/setup-firewall-direct.j2 dest={{ standalone_directory }}/firewall-setup-{{ playbook_name }}-service mode=0700
 
     - name: Setup firewall
       cron:
@@ -29,7 +29,7 @@
         user=root
         name="Setup firewall SlapOS Master"
         minute=*/5
-        job="/tmp/playbook-firewall-setup-{{ playbook_name }}-service > /dev/null 2>&1"
+        job="{{ standalone_directory }}/firewall-setup-{{ playbook_name }}-service > /dev/null 2>&1"
 
 
     - name: Adjust permissions

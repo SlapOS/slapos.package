@@ -1,266 +1,227 @@
 #!/opt/slapos/parts/python3/bin/python3
+"""Show the status of a standalone ERP5 deployment.
 
-import os
-import sys
-import subprocess
-import time
+erp5-show gets the information from the JSON RPC API of slapproxy.
+"""
+
+import configparser
 import getopt
-import sqlite3
-import ssl
-import urllib.request, urllib.error, urllib.parse
-from xml.dom import minidom
-import json
 import hashlib
-import string
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
 
-conn = sqlite3.connect("/opt/slapos/slapproxy.db")
-proxy_table_name_dict = {t.rstrip(string.digits): t for t, in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
+SLAPOS_CONFIGURATION = '/etc/opt/slapos/slapos.cfg'
+COMPUTER_GUID = 'local_computer'
+FRONTEND_SOFTWARE = 'software/rapid-cdn'
+# written by the standalone-shared role (frontend_custom_domain)
+FRONTEND_CUSTOM_DOMAIN_PATH = '/opt/deploy-standalone/frontend-custom-domain'
+INSTANCE_TITLE_PREFIX = 'instance-of-'
+
+
+def get_master_url():
+  configuration = configparser.ConfigParser()
+  configuration.read(SLAPOS_CONFIGURATION)
+  return configuration.get('slapos', 'master_url',
+                           fallback='http://127.0.0.1:8080').rstrip('/')
+
+
+def call(method, parameter_dict):
+  """Call a method of the JSON RPC API of slapproxy"""
+  request = urllib.request.Request(
+    '%s/%s' % (get_master_url(), method),
+    data=json.dumps(parameter_dict).encode(),
+    headers={'Content-Type': 'application/json'},
+    method='POST',
+  )
+  with urllib.request.urlopen(request) as response:
+    return json.load(response)
+
+
+def is_frontend(software_release):
+  return FRONTEND_SOFTWARE in software_release
+
 
 def fmt_date():
   return time.strftime("%Y%m%d")
 
-# get all of the installed software types by checking the SR urls
-# return a list, and run routine on all of them
+
 def discover_software():
-  qry = conn.execute("SELECT DISTINCT url FROM %(software)s" % proxy_table_name_dict)
-  return [row[0] for row in qry if row[0]]
+  """Return the software releases supplied on the computer.
+
+  The software releases that are removed (state "destroyed") are ignored.
+  """
+  result = call('slapos.allDocs.v0.compute_node_software_installation_list',
+                {'computer_guid': COMPUTER_GUID})
+  return [item['software_release_uri'] for item in result['result_list']
+          if item['state'] != 'destroyed']
+
+
+def get_instance_title(software_release):
+  """Return the title of the instance requested by the playbook"""
+  result = call('slapos.allDocs.v0.compute_node_instance_list',
+                {'computer_guid': COMPUTER_GUID})
+  for item in result['result_list']:
+    if item['software_release_uri'] == software_release and \
+        item['title'].startswith(INSTANCE_TITLE_PREFIX):
+      return item['title']
+  return None
+
 
 def get_connection_information(software_release):
-  if 'software/apache-frontend' not in software_release:
-    partition_reference = 'instance-of-%'
-  elif 'software/apache-frontend' in software_release:
-    partition_reference = 'apache-frontend-1'
-  else:
-    raise ValueError
-
-  qry = conn.execute("SELECT connection_xml FROM %(partition)s WHERE connection_xml IS NOT NULL AND software_release=? AND partition_reference LIKE ?" % proxy_table_name_dict, (software_release, partition_reference) )
-  xml = None
-  for row in qry:
-    xml = str(row[0])
-    break
-
-  if xml is None:
+  """Return (zope URL, zope password) of the instance"""
+  title = get_instance_title(software_release)
+  if title is None:
     return (None, None)
+  connection_dict = call('slapos.get.v0.instance_tree',
+                         {'title': title})['connection_parameters']
+  if '_' in connection_dict:
+    connection_dict = json.loads(connection_dict['_'])
+  if 'family-admin' in connection_dict:
+    return (connection_dict['family-admin'],
+            connection_dict['inituser-password'])
+  return (None, None)
 
-  instance = minidom.parseString(xml)
-  if partition_reference.startswith('instance-of-'):
-    try:
-      el = instance.getElementsByTagName('parameter')[0]
-      value = el.childNodes[0].nodeValue
-    except:
-      return "error"
-
-    # remove leading and trailing '"' character
-    # from serialized partition information inside SQlite DB
-    if value.startswith('"') and value.endswith('"'):
-      value = value[1:-1].replace('\\"', '"')
-
-    if not value.startswith("{"):
-      value = "\"" + value + "\""
-    json_text = json.loads(value)
-
-    if 'family-admin' in json_text:
-      return (json_text['family-admin'], json_text['inituser-password'])
-    elif 'insecure' in json_text:
-      return (json_text, None)
-    else:
-      return (None, None)
-  elif partition_reference == 'apache-frontend-1':
-    ip = None
-    for el in instance.getElementsByTagName('parameter'):
-      if el.getAttribute('id') == 'private-ipv4':
-        if len(el.childNodes) > 0:
-          ip = str(el.childNodes[0].nodeValue) or None
-          break
-    return (ip, None)
-  else:
-    raise ValueError
-
-def check_tables():
-  if 'partition' not in proxy_table_name_dict:
-    print("tables aren't ready yet, your build may have failed, check logs in /opt/slapos/log/")
-    sys.exit(0)
 
 def get_build_status(software_release):
+  """Return True if the software release is built, "error" if the build
+  failed and False if the build is not finished."""
   sr_hash = hashlib.md5(software_release.encode()).hexdigest()
-  try:
-    os.stat(os.path.join('/opt/slapgrid', sr_hash, '.completed'))
-  except OSError:
+  if os.path.exists(os.path.join('/opt/slapgrid', sr_hash, '.completed')):
+    return True
+  for path in ("/opt/slapos/log/slapos-node-software-" + fmt_date() + ".log",
+               "/opt/slapos/log/slapos-node-software.log"):
     try:
-      f = open("/opt/slapos/log/slapos-node-software-" + fmt_date() + ".log")
-    except Exception:
-      try:
-        f = open("/opt/slapos/log/slapos-node-software.log")
-      except Exception:
-        return False
-    lines = f.readlines()
-    if "ERROR" in lines[-3]:
+      with open(path, errors='replace') as f:
+        lines = f.readlines()
+    except IOError:
+      continue
+    if len(lines) >= 3 and "ERROR" in lines[-3]:
       return "error"
     return False
-  return True
+  return False
 
-# Check if the last two lines show the software finished building.
-# If an error came just before this, we'll report failure.
-# Otherwise it passed and we can move on.
-# We want to open today's log, as it is most up to date
 
-def status():
-  software_release_list = discover_software()
-  software_release_list_status = [get_build_status(software_release)
-          for software_release in software_release_list]
-  if len(software_release_list) == 2 and \
-      software_release_list_status == [True, True]:
-    build = True
-  else:
-    build = False
+def get_frontend_url():
+  try:
+    with open(FRONTEND_CUSTOM_DOMAIN_PATH) as f:
+      hostname = f.read().strip()
+  except IOError:
+    return None
+  if not hostname:
+    return None
+  return 'https://' + hostname
 
-  if build:
-    erp5_sr = [q for q in software_release_list if 'software/apache-frontend' not in q][0]
-    frn_sr = [q for q in software_release_list
-        if 'software/apache-frontend' in q][0]
-    zope_ip, pw = get_connection_information(erp5_sr)
 
-    try:
-      # by default try new apporach (domain based)...
-      hostname = open('/tmp/playbook-frontend-custom-domain').read().strip()
-    except Exception:
-      try:
-        # ...and fall back to old one (IP based)
-        hostname = open('/tmp/playbook-public-ipv4').read().strip()
-      except Exception:
-        frontend = None
-    else:
-      if len(hostname) == 0:
-        frontend = zope_ip
-      else:
-        frontend = 'https://' + hostname
-    frontend_ip, _ = get_connection_information(frn_sr)
-
-    connected = False
-    if frontend is not None:
-      # as frontend is already up, check if all is ready to serve requests
-      # before providing the access url to the user
-      ctx = ssl.create_default_context()
-      ctx.check_hostname = False
-      ctx.verify_mode = ssl.CERT_NONE
-
-      try:
-        r1 = urllib.request.urlopen(frontend, context=ctx)
-        r1_content = r1.read()
-        if b'Zope Management Interface' in r1_content or \
-           (b'Zope' in r1_content and b'Auto-generated default page' in r1_content):
-          connected = True
-        else:
-          print('URL %s ready, but does not reply with Zope' % frontend)
-      except urllib.error.URLError as e:
-        print("Zope not available yet: %s" % e)
-
-    if zope_ip is None or frontend is None or frontend_ip is None or not connected:
-      print("Build successful, please wait for instantiation")
-      sys.exit(2)
-
-    print(("Build successful, connect to:\n"
-           "  " + frontend))
-    if pw is not None:
-      print((" with\n"
-             "  username: zope  password: " + pw))
-  elif not build:
-    if 'error' in [software_release_list_status]:
-      print("An error occurred while building, check /opt/slapos/log/slapos-node-software-" + \
-            fmt_date() + ".log for details")
-      sys.exit(2)
-    else:
-      print("Your software is still building, be patient it can take a while")
-      sys.exit(2)
-
-  ipv6 = None
-  # check if the services are actually running (run slapos node and parse output)
-  if pw is None:
-    zope_ip = "https://" + zope_ip[zope_ip.index("@")+1:]
-
-  original_zope_ip = zope_ip
-  if "[" in zope_ip and "]" in zope_ip:
-    ipv6 = zope_ip[zope_ip.index("[")+1:zope_ip.index("]")]
-    with open("/etc/hosts", "ra+") as f:
-      if " erp5-instance" not in f.read():
-        f.write("\n%s   erp5-instance\n" % ipv6)
-    zope_ip = zope_ip.replace("[" + ipv6 + "]", "erp5-instance")
-
+def is_zope_served(url):
+  """Check that url serves the Zope root"""
   ctx = ssl.create_default_context()
   ctx.check_hostname = False
   ctx.verify_mode = ssl.CERT_NONE
-
   try:
-    r1 = urllib.request.urlopen(zope_ip, context=ctx)
+    content = urllib.request.urlopen(url, context=ctx).read()
   except urllib.error.URLError as e:
-    print("At least one of your services isn't running! Check with slapos node")
-    print("restart a service with slapos node restart slappart:service")
-    print("")
-    print("DEBUG information: %s" % e)
+    print("Zope not available yet: %s" % e)
+    return False
+  if b'Zope Management Interface' in content or \
+     (b'Zope' in content and b'Auto-generated default page' in content):
+    return True
+  print('URL %s ready, but does not reply with Zope' % url)
+  return False
+
+
+def status():
+  software_release_list = discover_software()
+  build_status_list = [get_build_status(software_release)
+                       for software_release in software_release_list]
+  if 'error' in build_status_list:
+    print("An error occurred while building, check "
+          "/opt/slapos/log/slapos-node-software.log for details")
+    sys.exit(2)
+  # the instance software release and the frontend software release
+  if len(software_release_list) != 2 or build_status_list != [True, True]:
+    print("Your software is still building, be patient it can take a while")
     sys.exit(2)
 
-  if r1.getcode() != 200:
-    print("At least one of your services isn't running! Check with slapos node")
-    print("restart a service with slapos node restart slappart:service")
+  erp5_sr = [sr for sr in software_release_list if not is_frontend(sr)][0]
+  zope_url, password = get_connection_information(erp5_sr)
+  frontend_url = get_frontend_url()
+  # the request to the frontend checks that the frontend is ready
+  if zope_url is None or frontend_url is None or \
+      not is_zope_served(frontend_url):
+    print("Build successful, please wait for instantiation")
     sys.exit(2)
 
-  if ipv6:
-    print("")
-    print("The URL above may require extra configuration if you want to access it")
-    print("from another machine. You can install an apache locally and include the")
-    print("the follow rewrite rule (http version):")
-    print("""
-  RewriteRule ^/(.*) %s/VirtualHostBase/http/%%{HTTP_HOST}/VirtualHostRoot/$1 [L,P]
-
-or (https version):
-
-  RewriteRule ^/(.*) %s/VirtualHostBase/https/%%{HTTP_HOST}/VirtualHostRoot/$1 [L,P]
-
-""" % (original_zope_ip, original_zope_ip))
+  print("Build successful, connect to:\n"
+        "  " + frontend_url)
+  if password is not None:
+    print(" with\n"
+          "  username: zope  password: " + password)
 
 
-def info(software_release):
-  if get_build_status(software_release):
-    print(get_connection_information(software_release))
-  else:
-    print("Information unavailable at this time, run " + sys.argv[0] + " -s for details")
+def info():
+  for software_release in discover_software():
+    if is_frontend(software_release):
+      continue
+    if get_build_status(software_release) is True:
+      print(get_connection_information(software_release))
+    else:
+      print("Information unavailable at this time, run " + sys.argv[0] +
+            " -s for details")
 
-def usage():
-  print ("Get the status and information of your ERP5 build\n"
-         "Usage:")
-  print ("  --help    (-h):  Print this message and exit\n"
-         "  --status  (-s):  Print the status of your ERP5 build\n"
-         "  --info    (-i):  Print the technical information about partition tables\n"
-         "  --dump    (-d):  Dump the entire database (alias for slapos proxy show)\n")
 
 def dump():
-  subprocess.call(["slapos", "proxy", "show", "-u", "/opt/slapos/slapproxy.db"])
+  """Print the software releases and the instances of the computer"""
+  dump_dict = {
+    'software_release_list': call(
+      'slapos.allDocs.v0.compute_node_software_installation_list',
+      {'computer_guid': COMPUTER_GUID})['result_list'],
+    'instance_list': [
+      call('slapos.get.v0.software_instance',
+           {'instance_guid': item['instance_guid']})
+      for item in call('slapos.allDocs.v0.compute_node_instance_list',
+                       {'computer_guid': COMPUTER_GUID})['result_list']],
+  }
+  print(json.dumps(dump_dict, indent=2, sort_keys=True))
+
+
+def usage():
+  print("Get the status and information of your ERP5 build\n"
+        "Usage:")
+  print("  --help    (-h):  Print this message and exit\n"
+        "  --status  (-s):  Print the status of your ERP5 build\n"
+        "  --info    (-i):  Print the connection information of the instance\n"
+        "  --dump    (-d):  Print the software releases and the instances\n")
+
 
 def main(argv):
-  # parse command line options
   try:
     opts, args = getopt.getopt(argv, "sihd", ["status", "info", "help", "dump"])
-  except getopt.error as msg:
+  except getopt.error:
     usage()
     sys.exit(2)
   if len(opts) == 0:
     usage()
     sys.exit(2)
-  # process arguments
   for opt, arg in opts:
     if opt in ("-h", "--help"):
-       usage()
-       sys.exit()
-    elif opt in ("-s", "--status"):
-      check_tables()
-      status()
-    elif opt in ("-i", "--info"):
-      check_tables()
-      for sr in discover_software():
-        info(sr)
-    elif opt in ("-d", "--dump"):
-      dump()
+      usage()
+      sys.exit()
+    try:
+      if opt in ("-s", "--status"):
+        status()
+      elif opt in ("-i", "--info"):
+        info()
+      elif opt in ("-d", "--dump"):
+        dump()
+    except urllib.error.URLError as e:
+      print("slapproxy is not available yet, check /opt/slapos/log/ (%s)" % e)
+      sys.exit(2)
+
 
 if __name__ == "__main__":
   main(sys.argv[1:])

@@ -54,6 +54,8 @@ parameter_dict = {
 ca_path = '/etc/slapos-ssl' 
 parameter_dict["shared-certificate-authority-path"] = ca_path 
 
+{% include 'frontend-parameter.j2' %}
+
 # Choose a title
 title = "{{ backend_instance_reference }}"
 
