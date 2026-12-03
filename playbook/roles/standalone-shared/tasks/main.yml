@@ -7,6 +7,15 @@
         - iptables
       state: present
 
+  # slapos node software compiles the software releases. Without MAKEFLAGS,
+  # make uses only one CPU.
+  - name: Compile the software releases with all the CPUs
+    lineinfile:
+      dest: /etc/cron.d/slapos-node
+      regexp: "^MAKEFLAGS="
+      line: "MAKEFLAGS=-j{{ ansible_processor_vcpus }}"
+      insertafter: "^MAILTO="
+
   - name: Create the directory of the generated files
     file: path={{ standalone_directory }} state=directory mode=0755
 
