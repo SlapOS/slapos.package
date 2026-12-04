@@ -7,11 +7,47 @@
         - iptables
       state: present
 
+  # slapos node software compiles the software releases. Without MAKEFLAGS,
+  # make uses only one CPU.
+  - name: Compile the software releases with all the CPUs
+    lineinfile:
+      dest: /etc/cron.d/slapos-node
+      regexp: "^MAKEFLAGS="
+      line: "MAKEFLAGS=-j{{ ansible_processor_vcpus }}"
+      insertafter: "^MAILTO="
+
+  # slapos node software downloads the binary cache archive of a software
+  # release to a temporary directory. On Debian 13, /tmp is a tmpfs of half
+  # the RAM, which is too small for the archive of ERP5.
+  - name: Download the binary cache archives to /var/tmp
+    lineinfile:
+      dest: /etc/cron.d/slapos-node
+      regexp: "^TMPDIR="
+      line: "TMPDIR=/var/tmp"
+      insertafter: "^MAILTO="
+
+  # Install the software releases only from the binary cache: all the
+  # URLs begin with http or /. slapos node software does not compile a
+  # software release, it retries the download until it succeeds.
+  - name: Force the binary cache for all the software releases
+    blockinfile:
+      dest: /etc/opt/slapos/slapos.cfg
+      insertafter: "^\\[networkcache\\]"
+      marker: "# {mark} ANSIBLE MANAGED BLOCK: binary cache"
+      block: |
+        download-from-binary-cache-force-url-list =
+          http
+          /
+
+  - name: Create the directory of the generated files
+    file: path={{ standalone_directory }} state=directory mode=0755
+
+  # erp5-show reads this file
   - name: Store domain for other scripts
-    copy: content="{{ frontend_custom_domain }}" dest=/tmp/playbook-frontend-custom-domain mode=0644
+    copy: content="{{ frontend_custom_domain }}" dest={{ standalone_directory }}/frontend-custom-domain mode=0644
 
   - name: create instance request script
-    template: src={{ request_instance_template }} dest=/tmp/playbook-request-{{ playbook_name }} mode=0700
+    template: src={{ request_instance_template }} dest={{ standalone_directory }}/request-{{ playbook_name }} mode=0700
 
   - name: Supply and Request ERP5 Cluster
     cron:
@@ -19,10 +55,10 @@
       user=root
       name="ERP5 Instance Request"
       minute=*/5
-      job="/usr/bin/slapos console '/tmp/playbook-request-{{ playbook_name }}' > /dev/null 2>&1"
+      job="/usr/bin/slapos console '{{ standalone_directory }}/request-{{ playbook_name }}' > /dev/null 2>&1"
 
   - name: create frontend request script
-    template: src={{ request_frontend_template }} dest=/tmp/playbook-request-frontend-{{ playbook_name }} mode=0700
+    template: src={{ request_frontend_template }} dest={{ standalone_directory }}/request-frontend-{{ playbook_name }} mode=0700
 
   - name: Supply and Request ERP5 Frontend
     cron:
@@ -30,10 +66,10 @@
       user=root
       name="ERP5 Frontend Request"
       minute=*/5
-      job="/usr/bin/slapos console '/tmp/playbook-request-frontend-{{ playbook_name }}' > /dev/null 2>&1"
+      job="/usr/bin/slapos console '{{ standalone_directory }}/request-frontend-{{ playbook_name }}' > /dev/null 2>&1"
 
   - name: Create firewall script
-    template: src={{ firewall_setup_template }} dest=/tmp/playbook-firewall-setup-{{ playbook_name }} mode=0700
+    template: src={{ firewall_setup_template }} dest={{ standalone_directory }}/firewall-setup-{{ playbook_name }} mode=0700
 
   - name: Setup firewall
     cron:
@@ -41,10 +77,13 @@
       user=root
       name="Setup firewall"
       minute=*/5
-      job="/tmp/playbook-firewall-setup-{{ playbook_name }} > /dev/null 2>&1"
+      job="{{ standalone_directory }}/firewall-setup-{{ playbook_name }} > /dev/null 2>&1"
 
   - name: create erp5-show
     copy: src=erp5-show dest=/usr/local/bin/erp5-show mode=0755
+
+  - name: create standalone-instance-ipv4
+    copy: src=standalone-instance-ipv4 dest=/usr/local/bin/standalone-instance-ipv4 mode=0755
 
   - name: Add startup script
     template: src=start-script.j2 dest=/usr/local/bin/{{ playbook_name }}-startup mode=0755
