@@ -2,7 +2,6 @@ import json
 
 software_url = '{{ software_release_url }}'
 # Choose a SlapOS Node
-# If you are deploying SlapOS Master with Webrunner, then computer_id is 'slaprunner'
 computer_id = 'local_computer'
 
 supply(software_url, computer_id)
@@ -59,17 +58,11 @@ parameter_dict["shared-certificate-authority-path"] = ca_path
 # Choose a title
 title = "{{ backend_instance_reference }}"
 
-erp5_instance = request(software_url,
+request(software_url,
   title,
   filter_kw={'computer_guid': computer_id},
   software_type='default',
   partition_parameter_kw={
    '_': json.dumps(parameter_dict, sort_keys=True, indent=2),
   }
-).getConnectionParameterDict()
-
-if '_' in erp5_instance:
-  backend_dict = json.loads(erp5_instance['_'])
-  if 'family-admin-v6' in backend_dict:
-    backend_url = str(backend_dict['family-admin-v6'])
-    open('{{ backend_url_path }}', 'w').write(backend_url)
+)
