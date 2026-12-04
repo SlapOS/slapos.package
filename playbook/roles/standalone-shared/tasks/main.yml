@@ -7,6 +7,31 @@
         - iptables
       state: present
 
+  # slapos node software downloads the binary cache archive of a software
+  # release to a temporary directory. On Debian 13, /tmp is a tmpfs of half
+  # the RAM, which is too small for the archive of ERP5.
+  # XXX: remove when the slapos-node package uses slapos.core >= 1.27.1,
+  # which downloads the archive in the software root.
+  - name: Download the binary cache archives to /var/tmp
+    lineinfile:
+      dest: /etc/cron.d/slapos-node
+      regexp: "^TMPDIR="
+      line: "TMPDIR=/var/tmp"
+      insertafter: "^MAILTO="
+
+  # Install the software releases only from the binary cache: all the
+  # URLs begin with http or /. slapos node software does not compile a
+  # software release, it retries the download until it succeeds.
+  - name: Force the binary cache for all the software releases
+    blockinfile:
+      dest: /etc/opt/slapos/slapos.cfg
+      insertafter: "^\\[networkcache\\]"
+      marker: "# {mark} ANSIBLE MANAGED BLOCK: binary cache"
+      block: |
+        download-from-binary-cache-force-url-list =
+          http
+          /
+
   - name: Create the directory of the generated files
     file: path={{ standalone_directory }} state=directory mode=0755
 
