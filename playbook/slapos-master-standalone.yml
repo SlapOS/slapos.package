@@ -21,7 +21,7 @@
 
   tasks:
     - name: Create firewall script for slapos master
-      template: src=roles/standalone-shared/templates/setup-firewall-direct.j2 dest=/tmp/playbook-firewall-setup-{{ playbook_name }}-service mode=0700
+      template: src=roles/standalone-shared/templates/setup-firewall-direct.j2 dest={{ standalone_directory }}/firewall-setup-{{ playbook_name }}-service mode=0700
 
     - name: Setup firewall
       cron:
@@ -29,7 +29,7 @@
         user=root
         name="Setup firewall SlapOS Master"
         minute=*/5
-        job="/tmp/playbook-firewall-setup-{{ playbook_name }}-service > /dev/null 2>&1"
+        job="{{ standalone_directory }}/firewall-setup-{{ playbook_name }}-service > /dev/null 2>&1"
 
 
     - name: Adjust permissions
