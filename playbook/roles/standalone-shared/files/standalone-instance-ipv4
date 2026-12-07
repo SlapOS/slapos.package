@@ -1,0 +1,66 @@
+#!/opt/slapos/parts/python3/bin/python3
+"""Print the IPv4 address of an instance of the standalone deployment.
+
+Usage: standalone-instance-ipv4 <root instance title> <title>
+
+The instance is selected by the title of its root instance (the instance
+requested by the playbook) and by its own title or software type. It
+prints nothing if the instance does not exist yet.
+
+standalone-instance-ipv4 gets the information from the JSON RPC API of
+slapproxy.
+"""
+
+import configparser
+import json
+import sys
+import urllib.error
+import urllib.request
+
+SLAPOS_CONFIGURATION = '/etc/opt/slapos/slapos.cfg'
+COMPUTER_GUID = 'local_computer'
+
+
+def get_master_url():
+  configuration = configparser.ConfigParser()
+  configuration.read(SLAPOS_CONFIGURATION)
+  return configuration.get('slapos', 'master_url',
+                           fallback='http://127.0.0.1:8080').rstrip('/')
+
+
+def call(method, parameter_dict):
+  """Call a method of the JSON RPC API of slapproxy"""
+  request = urllib.request.Request(
+    '%s/%s' % (get_master_url(), method),
+    data=json.dumps(parameter_dict).encode(),
+    headers={'Content-Type': 'application/json'},
+    method='POST',
+  )
+  with urllib.request.urlopen(request) as response:
+    return json.load(response)
+
+
+def main(root_instance_title, title):
+  instance_list = call('slapos.allDocs.v0.compute_node_instance_list',
+                       {'computer_guid': COMPUTER_GUID})['result_list']
+  for item in instance_list:
+    instance = call('slapos.get.v0.software_instance',
+                    {'instance_guid': item['instance_guid']})
+    if instance['root_instance_title'] != root_instance_title:
+      continue
+    if title not in (instance['title'], instance['software_type']):
+      continue
+    for _, address in instance['ip_list']:
+      if ':' not in address:
+        print(address)
+        return
+
+
+if __name__ == '__main__':
+  if len(sys.argv) != 3:
+    sys.exit(__doc__)
+  try:
+    main(*sys.argv[1:])
+  except urllib.error.URLError:
+    # slapproxy is not available yet
+    pass
