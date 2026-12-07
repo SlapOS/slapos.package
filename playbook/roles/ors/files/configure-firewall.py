@@ -12,11 +12,25 @@ with open('/proc/sys/net/ipv6/conf/all/forwarding', 'w+') as f:
 
 # Set correct iptables rules
 os.makedirs('/etc/iptables', exist_ok=True)
-interface_list = []
-for interface in run('find /sys/class/net -type l -printf %f\\n').stdout.strip().split('\n'):
-    if not os.path.realpath(f'/sys/class/net/{interface}').startswith('/sys/devices/virtual'):
-        interface_list.append(interface)
-interface_list = sorted(interface_list)
+# A network port is a bond, or a physical interface that is not in a bond.
+# The ports of a bond carry no address: re6st and the NAT use the bond.
+def network_port_list():
+    physical_list = []
+    port_list = []
+    for interface in os.listdir('/sys/class/net'):
+        path = f'/sys/class/net/{interface}'
+        # Skip the files of /sys/class/net, like bonding_masters
+        if not os.path.islink(path):
+            continue
+        if os.path.isdir(f'{path}/bonding'):
+            port_list.append(interface)
+        elif not os.path.realpath(path).startswith('/sys/devices/virtual'):
+            physical_list.append(interface)
+            if not os.path.lexists(f'{path}/master'):
+                port_list.append(interface)
+    return sorted(port_list), sorted(physical_list)
+
+interface_list, _ = network_port_list()
 conf_v4     = "/etc/iptables/rules.v4"
 tmp_conf_v4 = f"/tmp/rules.v4.{time.time()}"
 conf_v6     = "/etc/iptables/rules.v6"
