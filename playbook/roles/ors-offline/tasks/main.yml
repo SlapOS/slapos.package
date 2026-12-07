@@ -38,14 +38,28 @@
         - slapproxy_ipv6.stdout_lines | length == 1
       fail_msg: "Cannot read the slapproxy addresses in {{ slapproxy_partition.stdout }}. Wait until the slapproxy instance is ready."
 
-  - name: Check the main interface
-    stat: path=/sys/class/net/{{ ors_main_interface }}/device
-    register: ors_main_interface_device
+  - name: Find the network ports
+    shell: 'for i in /sys/class/net/en*; do [ -e "$i/device" ] && basename "$i"; done; true'
+    register: ors_port_list
+    changed_when: false
+    check_mode: false
 
-  - name: Check that the main interface is a physical interface
+  - name: Check the network ports
     assert:
-      that: ors_main_interface != "" and ors_main_interface_device.stat.exists
-      fail_msg: "'{{ ors_main_interface }}' is not a physical interface. Set ors_main_interface to the interface that gives the internet access to the ORS."
+      that:
+        - ors_port_list.stdout_lines | length > 0
+        - ors_bond_mac_address is match("^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+      fail_msg: "No en* network port, or no MAC address for {{ ors_bond_interface }}. Set ors_bond_mac_address to the MAC address of the port that gives the internet access."
+
+  # 10-ors-bond-port.network comes before dhcp.network, so networkd puts the
+  # en* ports in the bond instead of configuring them with DHCP
+  - name: Configure the bond of the network ports
+    template: src={{ item.src }} dest=/etc/systemd/network/{{ item.dest }} owner=root group=root mode=0644
+    with_items:
+      - {src: bond.netdev.j2, dest: "10-ors-{{ ors_bond_interface }}.netdev"}
+      - {src: bond.network.j2, dest: "10-ors-{{ ors_bond_interface }}.network"}
+      - {src: bond-port.network.j2, dest: 10-ors-bond-port.network}
+    register: ors_bond
 
   # bouture_configure copies slapos.cfg, so set the interface before
   - name: Set slapos main interface
@@ -55,6 +69,15 @@
   - name: Set re6st main interface
     lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^main-interface " line="main-interface {{ ors_main_interface }}" state=present
     register: re6st_main_interface
+
+  # babel runs on the bond. The ports of the bond have no address.
+  - name: Remove the network ports from re6st
+    lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^interface en" state=absent
+    register: re6st_port_interface
+
+  - name: Add the bond to re6st
+    lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^interface {{ ors_main_interface }}$" line="interface {{ ors_main_interface }}" state=present
+    register: re6st_bond_interface
 
   # re6st starts dnsmasq to send router advertisements on the main interface
   - name: Enable router advertisements from re6st
@@ -127,8 +150,9 @@
   - name: Add slapos bouture failover in cron
     lineinfile: dest=/etc/cron.d/slapos-node regexp="slapos node instance|bouture_failover" line="{{ bouture_cron_line }}" state=present
 
-  # The addresses of the previous interface stay until a reboot
+  # The addresses of the previous interface stay until a reboot. networkd
+  # creates the bond and moves the ports into it at boot.
   - name: Ask for a reboot
     debug:
       msg: "The network configuration of re6st or slapos changed. Reboot the ORS."
-    when: slapos_main_interface.changed or re6st_main_interface.changed or re6st_router_advertisement_on.changed or re6st_router_advertisement_off.changed
+    when: ors_bond.changed or slapos_main_interface.changed or re6st_main_interface.changed or re6st_port_interface.changed or re6st_bond_interface.changed or re6st_router_advertisement_on.changed or re6st_router_advertisement_off.changed
