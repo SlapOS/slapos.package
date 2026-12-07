@@ -265,6 +265,7 @@ class TestNetwork(OrsConfigTestCase):
     self.assertIn('LinkLocalAddressing=ipv6\n', network)
     self.assertIn('Address=2001:db8:0:100::2/56\n', network)
     self.assertIn('Gateway=fe80::1\n', network)
+    self.assertNotIn('ClientIdentifier', network)
     self.assertIn('DNS=\nDNS=2001:db8::53 192.0.2.53\n',
       self.readFile(self.dns_file))
     # Nothing is persistent before the confirmation
@@ -387,6 +388,47 @@ class TestNetwork(OrsConfigTestCase):
     warning_list = self.apply(network)['warning-list']
     self.assertEqual(len(warning_list), 1)
     self.assertIn('/56 or shorter', warning_list[0])
+
+
+class TestBond(OrsConfigTestCase):
+
+  interface_name = 'bond0'
+  network_file = 'run/systemd/network/05-ors-config-bond0.network'
+  dns_dropin = 'run/systemd/network/10-ors-bond0.network.d/ors-config.conf'
+
+  def setUp(self):
+    super(TestBond, self).setUp()
+    os.makedirs(os.path.join(self.root, 'sys/class/net/bond0/bonding'))
+    for name in ('enp2s0', 'enp0s31f6'):
+      os.symlink('../bond0',
+        os.path.join(self.root, 'sys/class/net', name, 'master'))
+
+  def test_port_list(self):
+    self.assertEqual(self.api.networkPortList(), ['bond0'])
+    self.assertNotIn('error', self.api.status())
+
+  def test_bond_member_refused(self):
+    self.writeFile('etc/opt/slapos/slapos.cfg', SLAPOS_CFG % 'enp2s0')
+    with self.assertRaisesRegex(ors_config.ApiError, 'not a network port'):
+      self.api.apply(STATIC_REQUEST)
+
+  def test_static(self):
+    self.api.apply({'network': STATIC_NETWORK})
+    network = self.readFile(self.network_file)
+    self.assertIn('Name=bond0\n', network)
+    self.assertIn('ClientIdentifier=mac\n', network)
+
+  def test_dhcp_dns(self):
+    dhcp = {'ipv6-mode': 're6st', 'dns': {'mode': 'dhcp'}}
+    first = self.api.apply({'network': dhcp})['hash']
+    self.assertIn('UseDNS=yes', self.readFile(self.dns_dropin))
+    self.assertFalse(self.exists(
+      'run/systemd/network/dhcp.network.d/ors-config.conf'))
+    self.api.apply({'network': dhcp, 'confirm': first})
+    second = self.api.apply({'network': STATIC_NETWORK})['hash']
+    self.assertFalse(self.exists(self.dns_dropin))
+    self.api.rollback(second)
+    self.assertTrue(self.exists(self.dns_dropin))
 
 
 class TestSlapos(OrsConfigTestCase):

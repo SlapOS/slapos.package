@@ -15,14 +15,18 @@ commands of this directory and to nothing else in it.
   fields and checks the type and the range of each value.
 - The result is JSON on stdout. On error, the result is `{"error": "..."}` and
   the exit code is 1.
-- The commands keep IPv4 DHCP and IPv6 link-local addressing on every physical
+- The commands keep IPv4 DHCP and IPv6 link-local addressing on every network
   port. These are the rescue paths to the device.
+- A network port is the bond of the en* ports (`bond0`, installed by the
+  ors-offline playbook), or a physical port that is not in a bond. With the
+  bond, the cable can be in any en* port.
 - The log is `/var/log/ors-config.log`.
 - The playbook installs
   `/etc/systemd/network/dhcp.network.d/ors-config-keep-configuration.conf`
   (`KeepConfiguration=yes`). Without it, networkd removes the re6st and slapos
   addresses of an interface when it reconfigures the interface. The network
-  commands refuse to run when this file is missing.
+  commands refuse to run when this file is missing. The `.network` file of the
+  bond has the same option.
 - The network commands run `networkctl reload` and no
   `networkctl reconfigure`, so networkd reconfigures only the interfaces whose
   configuration changed.
@@ -35,16 +39,16 @@ Shows the state of the device. Stdin is not read.
 
 The result gives the committed IPv6 mode, the committed and pending
 configurations, the re6stnet state, the carrier and the addresses of the
-physical ports, the default routes, the DNS servers in use and the slapos node
+network ports, the default routes, the DNS servers in use and the slapos node
 configuration (master URL, computer reference, certificate subject and expiry).
 The field `error` is present when the IPv6 interface of slapos is not a
-physical port.
+network port.
 
 ### `apply`
 
 Applies a configuration of the network and of the slapos node. The IPv6
 interface of slapos (`[slapformat] ipv6_interface`, else `interface_name`, in
-`/etc/opt/slapos/slapos.cfg`) must be a physical port. The command fails while
+`/etc/opt/slapos/slapos.cfg`) must be a network port. The command fails while
 it is `lo`.
 
 ```json
