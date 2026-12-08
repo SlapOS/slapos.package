@@ -1,0 +1,10 @@
+ors_config_dir: /opt/ors-config
+ors_config_ca_bundle: /etc/ssl/certs/ca-certificates.crt
+# Environment variables that make OpenSSL, python requests, curl, git and
+# Node.js use ors_config_ca_bundle
+ors_config_ca_environment_list:
+  - SSL_CERT_FILE
+  - REQUESTS_CA_BUNDLE
+  - CURL_CA_BUNDLE
+  - GIT_SSL_CAINFO
+  - NODE_EXTRA_CA_CERTS

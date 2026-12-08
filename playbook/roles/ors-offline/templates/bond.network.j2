@@ -1,0 +1,19 @@
+# Installed by the ors-offline role of slapos.package. Do not edit.
+# The ors-config root API can add a 05-ors-config-{{ ors_bond_interface }}.network
+# file in /run/systemd/network that replaces this file.
+[Match]
+Name={{ ors_bond_interface }}
+
+[Network]
+DHCP=ipv4
+DNSSEC=no
+IPv6AcceptRA=no
+LinkLocalAddressing=ipv6
+# Keep the addresses of re6st and slapos format when networkd reconfigures
+# the bond
+KeepConfiguration=yes
+
+[DHCPv4]
+UseDNS=false
+# The same IPv4 lease, whatever the active port
+ClientIdentifier=mac

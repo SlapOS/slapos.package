@@ -1,0 +1,12 @@
+# Installed by the ors-offline role of slapos.package. Do not edit.
+[NetDev]
+Name={{ ors_bond_interface }}
+Kind=bond
+MACAddress={{ ors_bond_mac_address }}
+
+[Bond]
+Mode=active-backup
+MIIMonitorSec=100ms
+# After a change of the active port, send the IGMP and MLD reports again, so
+# that the switch sends the babel multicast to the new port
+ResendIGMP=3
