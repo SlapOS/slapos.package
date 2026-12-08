@@ -6,7 +6,9 @@
     computer_name: "noname"
     re6sttoken: "notoken"
     location: ""
-    enable_router_advertisement: 'no'
+    # Router advertisements on the main interface give the devices of the
+    # LAN an IPv6 route to the ORS. The offline access to the ORS needs them.
+    enable_router_advertisement: 'yes'
     re6st_fingerprint: "sha256:3dfbc7a2daaa34214c92e52d45edf6056aa9cb4ad3b498f255f51609c1302de3"
     re6st_registry_url: "https://re6st-registry.nxdcdn.com/"
 
