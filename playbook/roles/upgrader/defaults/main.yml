@@ -2,3 +2,4 @@ period_minute: '0'
 period_hour: '*/3'
 extra_playbook: ''
 repeat_until_success: False
+wait_for_network: "while ! curl -Is -o /dev/null --max-time 10 $(apt-get indextargets --format '$(REPO_URI)' | sort -u | head -n1) ; do sleep 1 ; done"
