@@ -1,8 +1,101 @@
 ---
 
+  - name: Find the slapproxy partition
+    shell: 'grep -lR "software_release_url = .*software/slapproxy/software.cfg" $(find /srv/slapgrid -type f -name "buildout.cfg") | xargs -r -n1 dirname'
+    register: slapproxy_partition
+    changed_when: false
+    failed_when: false
+    check_mode: false
+
+  - name: Check that the slapproxy instance is deployed
+    assert:
+      that: slapproxy_partition.stdout_lines | length == 1
+      fail_msg: "No slapproxy instance found in /srv/slapgrid. Request the slapproxy service first, then wait until it is ready."
+
+  # bouture uses the plain HTTP address of slapproxy on the local IPv4
+  # network of the partitions:
+  #  - this address does not change when the IPv6 prefix changes (static IPv6
+  #    mode of ors-config),
+  #  - the HTTPS frontend of slapproxy has a self-signed certificate that the
+  #    slapos node cannot check.
+  - name: Get slapproxy URL
+    shell: 'printf "http://%s:%s" "$(sed -n "s/^host *= *//p" {{ slapproxy_partition.stdout }}/etc/slapproxy.cfg)" "$(sed -n "s/^port *= *//p" {{ slapproxy_partition.stdout }}/etc/slapproxy.cfg)"'
+    register: slapproxy_url
+    changed_when: false
+    check_mode: false
+
+  # The monitor interface is for the browsers, through the HTTPS frontend
   - name: Get slapproxy ipv6
-    shell: 'sed -n "s/^ipv6-random = \(.*\)/\1/gp" $(dirname $(grep -lR "software_release_url = .*software/slapproxy/software.cfg" $(find /srv/slapgrid -type f -name "buildout.cfg")))/.installed.cfg'
+    shell: 'sed -n "s/^ipv6-random = \(.*\)/\1/p" {{ slapproxy_partition.stdout }}/.installed.cfg'
     register: slapproxy_ipv6
+    changed_when: false
+    check_mode: false
+
+  - name: Check the slapproxy addresses
+    assert:
+      that:
+        - slapproxy_url.stdout is match("^http://[0-9.]+:[0-9]+$")
+        - slapproxy_ipv6.stdout_lines | length == 1
+      fail_msg: "Cannot read the slapproxy addresses in {{ slapproxy_partition.stdout }}. Wait until the slapproxy instance is ready."
+
+  - name: Find the network ports
+    shell: 'for i in /sys/class/net/en*; do [ -e "$i/device" ] && basename "$i"; done; true'
+    register: ors_port_list
+    changed_when: false
+    check_mode: false
+
+  - name: Check the network ports
+    assert:
+      that:
+        - ors_port_list.stdout_lines | length > 0
+        - ors_bond_mac_address is match("^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+      fail_msg: "No en* network port, or no MAC address for {{ ors_bond_interface }}. Set ors_bond_mac_address to the MAC address of the port that gives the internet access."
+
+  # 10-ors-bond-port.network comes before dhcp.network, so networkd puts the
+  # en* ports in the bond instead of configuring them with DHCP
+  - name: Configure the bond of the network ports
+    template: src={{ item.src }} dest=/etc/systemd/network/{{ item.dest }} owner=root group=root mode=0644
+    with_items:
+      - {src: bond.netdev.j2, dest: "10-ors-{{ ors_bond_interface }}.netdev"}
+      - {src: bond.network.j2, dest: "10-ors-{{ ors_bond_interface }}.network"}
+      - {src: bond-port.network.j2, dest: 10-ors-bond-port.network}
+    register: ors_bond
+
+  # bouture_configure copies slapos.cfg, so set the interface before
+  - name: Set slapos main interface
+    lineinfile: dest=/etc/opt/slapos/slapos.cfg regexp="^interface_name" line="interface_name = {{ ors_main_interface }}" state=present
+    register: slapos_main_interface
+
+  - name: Set re6st main interface
+    lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^main-interface " line="main-interface {{ ors_main_interface }}" state=present
+    register: re6st_main_interface
+
+  # babel runs on the bond. The ports of the bond have no address.
+  - name: Remove the network ports from re6st
+    lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^interface en" state=absent
+    register: re6st_port_interface
+
+  - name: Add the bond to re6st
+    lineinfile: dest=/etc/re6stnet/re6stnet.conf regexp="^interface {{ ors_main_interface }}$" line="interface {{ ors_main_interface }}" state=present
+    register: re6st_bond_interface
+
+  # re6st starts dnsmasq to send router advertisements on the main interface
+  - name: Enable router advertisements from re6st
+    lineinfile:
+      dest: /etc/re6stnet/re6stnet.conf
+      regexp: '^#?daemon "exec dnsmasq '
+      line: 'daemon "exec dnsmasq --conf-file=/dev/null -p0 -k8 - -i $re6stnet_iface -F ${re6stnet_subnet%/*},ra-only,$((${re6stnet_subnet#*/}>64 ? ${re6stnet_subnet#*/} : 64)),1d"'
+      state: present
+    register: re6st_router_advertisement_on
+    when: enable_router_advertisement == 'yes'
+
+  - name: Disable router advertisements from re6st
+    replace:
+      dest: /etc/re6stnet/re6stnet.conf
+      regexp: '^(daemon "exec dnsmasq .*)$'
+      replace: '#\1'
+    register: re6st_router_advertisement_off
+    when: enable_router_advertisement != 'yes'
 
   - name: Create {{ bouture_etc }} directory
     file: path="{{ bouture_etc }}" state=directory mode=0755
@@ -49,8 +142,17 @@
   - name: Run bouture_configure
     shell: '{{ bouture_opt }}/bouture_configure'
 
-  - name: Add slapos bouture failover in cron
-    lineinfile: dest=/etc/cron.d/slapos-node regexp="slapos node instance" line="* * * * * root {{ bouture_opt }}/bouture_failover >> {{ bouture_log }}/slapos-node-instance.log 2>&1" state=present
+  # The bouture line replaces the slapos node instance line. Each run keeps
+  # only one bouture line, also when the line of a previous run differs.
+  - name: Remove other slapos bouture failover lines from cron
+    lineinfile: dest=/etc/cron.d/slapos-node regexp="^(?!{{ bouture_cron_line | regex_escape }}$).*bouture_failover" state=absent
 
-  - name: Set slapos main interface
-    lineinfile: dest=/etc/opt/slapos/slapos.cfg regexp="^interface_name" line="interface_name = {{ ansible_default_ipv4.interface }}" state=present
+  - name: Add slapos bouture failover in cron
+    lineinfile: dest=/etc/cron.d/slapos-node regexp="slapos node instance|bouture_failover" line="{{ bouture_cron_line }}" state=present
+
+  # The addresses of the previous interface stay until a reboot. networkd
+  # creates the bond and moves the ports into it at boot.
+  - name: Ask for a reboot
+    debug:
+      msg: "The network configuration of re6st or slapos changed. Reboot the ORS."
+    when: ors_bond.changed or slapos_main_interface.changed or re6st_main_interface.changed or re6st_port_interface.changed or re6st_bond_interface.changed or re6st_router_advertisement_on.changed or re6st_router_advertisement_off.changed

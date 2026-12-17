@@ -2,3 +2,11 @@ bouture_etc: /etc/opt/slapos/bouture
 bouture_log: /opt/slapos/log
 bouture_run: /opt/slapos
 bouture_opt: /opt/bouture
+# The en* ports of the ORS go into an active-backup bond. re6st and slapos
+# put their addresses on the bond, so the cable can be in any port.
+ors_bond_interface: bond0
+# The bond takes the MAC address of the port that gives the internet access.
+# The IPv6 link-local address of the ORS stays the same.
+ors_bond_mac_address: "{{ ansible_default_ipv4.macaddress | default('') }}"
+ors_main_interface: "{{ ors_bond_interface }}"
+bouture_cron_line: "* * * * * root {{ bouture_opt }}/bouture_failover >> {{ bouture_log }}/slapos-node-instance.log 2>&1"
