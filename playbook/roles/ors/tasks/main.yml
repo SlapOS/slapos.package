@@ -47,6 +47,17 @@
   - name: Copy setcap script
     copy: src=setcap dest={{ simpleran_dir }} owner=root mode=550
 
+  # The partitions are in the group slapsoft, and some Amarisoft archives
+  # give write access to this group. Files keep their owner: chown removes
+  # the file capabilities.
+  - name: Remove the write access of the partitions to /opt/amarisoft
+    shell: |
+      [ -d /opt/amarisoft ] || exit 0
+      find /opt/amarisoft ! -type l -perm /022 -print -exec chmod go-w {} +
+      find /opt/amarisoft -type d ! -user root -print -exec chown root:root {} +
+    register: amarisoft_permissions
+    changed_when: amarisoft_permissions.stdout != ""
+
 # SSD image backports
 #
   - stat: path="/opt/upgrader/playbook-tmp"

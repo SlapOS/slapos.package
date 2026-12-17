@@ -1,0 +1,13 @@
+---
+
+  - debug:
+      msg: "2026-12-14 Backport"
+
+  # systemd 249 reads KeepConfiguration only in the [Network] section
+  - name: Put KeepConfiguration in the [Network] section of dhcp.network
+    copy: src=systemd-dhcp-network dest=/etc/systemd/network/dhcp.network owner=root mode=644
+    register: dhcp_network
+
+  - name: Reload systemd-networkd
+    command: networkctl reload
+    when: dhcp_network.changed
