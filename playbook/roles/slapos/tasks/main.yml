@@ -13,3 +13,5 @@
   - name: Run slapos format for initial bootstrap
     shell: "slapos node format --now --alter_user=True"
     when: xslapos_cfg.stat.exists == True
+
+  - import_tasks: node-certificate.yml

@@ -1,0 +1,9 @@
+---
+
+  - name: Check the mode of the computer certificate
+    stat: path=/etc/opt/slapos/ssl/certificate
+    register: slapos_certificate
+
+  - name: Let partitions read the computer certificate
+    file: path=/etc/opt/slapos/ssl/certificate mode=0644
+    when: slapos_certificate.stat.exists and slapos_certificate.stat.mode != '0644'
