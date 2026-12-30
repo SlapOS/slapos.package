@@ -26,10 +26,6 @@
     include_tasks: 2026-11-20.yml
     when: 1795188600 > lookup('file', '/opt/upgrader/last-backport')|int
 
-  - name: Run 2026-12-08 backport
-    include_tasks: 2026-12-08.yml
-    when: 1796725210 > lookup('file', '/opt/upgrader/last-backport')|int
-
   - name: Run 2026-12-14 backport
     include_tasks: 2026-12-14.yml
     when: 1797247022 > lookup('file', '/opt/upgrader/last-backport')|int
