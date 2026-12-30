@@ -5,8 +5,9 @@ Name=en*
 DHCP=ipv4
 DNSSEC=no
 IPv6AcceptRA=no
+# Keep the addresses of re6st and slapos format when networkd restarts or
+# reconfigures the interface
+KeepConfiguration=yes
 
 [DHCP]
 UseDNS=false
-CriticalConnection=yes
-KeepConfiguration=yes

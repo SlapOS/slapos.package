@@ -22,7 +22,11 @@ while getopts "c:tbvshm" opt; do
 done
 OPTIND=1
 
-if [ $CHANNEL -eq 0 ] ; then
+if ! [[ "$CHANNEL" =~ ^[0-9]{1,2}$ ]] ; then
+  usage; exit 1
+fi
+
+if [ "$CHANNEL" -eq 0 ] ; then
   PRODUCT="$(lsusb -d 0403:6014 -v 2> /dev/null |sed -n 's/^  iProduct *[0-9]* \(.*\)$/\1/gp')"
   SERIAL="$(lsusb -d 0403:6014 -v 2> /dev/null |sed -n 's/^  iSerial *[0-9]* \(.*\)$/\1/gp')"
 fi

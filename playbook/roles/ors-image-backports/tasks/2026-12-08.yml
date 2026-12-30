@@ -1,0 +1,51 @@
+---
+
+  - debug:
+      msg: "2026-12-08 Backport"
+
+  # Put the en* network ports in the bond bond0. If the bond does not get
+  # the network back, the script goes back to the ports.
+  - name: Configure the bond of the network ports
+    script: configure-bond.py
+    register: ors_bond
+    changed_when: ors_bond.stdout_lines | last == 'changed'
+
+  - debug:
+      var: ors_bond.stdout_lines
+
+  # An ORS in offline mode has its IPv6 addresses on a port. The ports of
+  # the bond have no address, so use the bond.
+  - name: Use the bond for slapos
+    replace: dest={{ item }} regexp="^interface_name *= *en.*$" replace="interface_name = bond0"
+    with_items:
+      - /etc/opt/slapos/slapos.cfg
+      - /etc/opt/slapos/bouture/slapos.cfg
+    register: ors_bond_slapos
+    when: ors_bond.stdout_lines | last in ['changed', 'unchanged']
+    failed_when: false
+
+  - stat: path=/etc/re6stnet/re6stnet.conf
+    register: re6st_conf
+
+  - name: Use the bond as re6st main interface
+    replace: dest=/etc/re6stnet/re6stnet.conf regexp="^main-interface +en.*$" replace="main-interface bond0"
+    register: ors_bond_re6st_main_interface
+    when: re6st_conf.stat.exists and ors_bond.stdout_lines | last in ['changed', 'unchanged']
+
+  # These scripts of the ors role put babel and the NAT on the bond. The re6st
+  # script restarts re6st when it changes the interfaces.
+  - name: Use the bond for re6st
+    script: "{{ role_path }}/../ors/files/configure-re6st.py"
+    when: re6st_conf.stat.exists and ors_bond.stdout_lines | last in ['changed', 'unchanged']
+
+  - name: Use the bond for the NAT
+    script: "{{ role_path }}/../ors/files/configure-firewall.py"
+    when: ors_bond.stdout_lines | last in ['changed', 'unchanged']
+
+  - name: Restart re6st for the main interface
+    systemd: name=re6stnet.service state=restarted
+    when: ors_bond_re6st_main_interface.changed | default(false)
+
+  - name: Put the slapos addresses on the bond
+    shell: /opt/slapos/bin/slapos node format --now >> /opt/slapos/log/slapos-node-format.log 2>&1
+    when: ors_bond_slapos.results[0].changed | default(false)

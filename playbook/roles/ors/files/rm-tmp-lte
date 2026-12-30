@@ -1,3 +1,9 @@
 #!/bin/bash
+# Remove the temporary files /tmp/.lte<NAME>* of the Amarisoft software
 
-rm -f /tmp/.lte$1*
+NAME="$1"
+if [ "$#" -ne 1 ] || ! [[ "$NAME" =~ ^[A-Za-z0-9_-]{1,32}$ ]] ; then
+  >&2 echo "Usage: $0 NAME (letters, digits, _ and -)" ; exit 1
+fi
+
+rm -f -- /tmp/.lte"$NAME"*
