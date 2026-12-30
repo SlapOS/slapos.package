@@ -1,0 +1,18 @@
+---
+
+  - debug:
+      msg: "2026-12-30 Backport"
+
+  # The ports of the bond keep their own MAC address (FailOverMACPolicy=active
+  # in 10-ors-bond0.netdev). The Amarisoft license host ID comes from the MAC
+  # addresses of the ports. With the old policy, all ports have the MAC
+  # address of the bond, and the license of the ORS does not match.
+  # The script updates the files of the bond. The running bond keeps the old
+  # policy until the next reboot.
+  - name: Keep the MAC address of each port of the bond
+    script: configure-bond.py
+    register: ors_bond_mac_policy
+    changed_when: "'Updated the files' in ors_bond_mac_policy.stdout"
+
+  - debug:
+      var: ors_bond_mac_policy.stdout_lines

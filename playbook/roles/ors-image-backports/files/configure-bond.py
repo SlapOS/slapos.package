@@ -38,6 +38,11 @@ MACAddress={mac}
 [Bond]
 Mode=active-backup
 MIIMonitorSec=100ms
+# Each port keeps its own MAC address, and the bond takes the MAC address of
+# the active port. The Amarisoft license host ID comes from the MAC addresses
+# of the ports: if the ports take the MAC address of the bond, the host ID
+# changes and the license does not match.
+FailOverMACPolicy=active
 # After a change of the active port, send the IGMP and MLD reports again, so
 # that the switch sends the babel multicast to the new port
 ResendIGMP=3
@@ -59,7 +64,9 @@ KeepConfiguration=yes
 
 [DHCPv4]
 UseDNS=false
-# The same IPv4 lease, whatever the active port
+# The client identifier is the MAC address of the bond, which is the MAC
+# address of the active port. With the cable in the same port, the IPv4 lease
+# stays the same.
 ClientIdentifier=mac
 """
 
@@ -164,6 +171,14 @@ def main():
         changed |= write(PORT_FILE, PORT.format(bond=BOND))
         if changed:
             run('networkctl', 'reload')
+            log('Updated the files of %s' % BOND)
+        # The kernel does not change the MAC address policy of a bond that
+        # has ports. networkd uses the policy of the file when it creates
+        # the bond again, at the next boot.
+        policy = read('/sys/class/net/%s/bonding/fail_over_mac' % BOND)
+        if policy.split()[:1] != ['active']:
+            log('The running %s has the MAC address policy "%s". It uses '
+                '"active" after the next reboot.' % (BOND, policy))
         log('unchanged')
         return
     if os.path.exists(FAILED_FILE):
